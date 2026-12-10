@@ -1,0 +1,19 @@
+{
+  "name": "@gaa/studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mastra Studio for the Game AI platform: the same agents, workflows and storage as the API server.",
+  "scripts": {
+    "dev": "npm run clean && mastra dev --dir src/mastra",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('.mastra',{recursive:true,force:true});for(const p of fs.readdirSync('../../packages'))fs.rmSync('../../packages/'+p+'/node_modules/.cache',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@gaa/harness": "0.1.0",
+    "@gaa/game-integration": "0.1.0",
+    "@mastra/core": "^1.89.0"
+  },
+  "devDependencies": {
+    "mastra": "1.43.0"
+  }
+}
