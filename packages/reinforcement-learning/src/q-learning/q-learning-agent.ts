@@ -1,6 +1,7 @@
 import { ActionSpace } from '../actions/action-space';
 import { createRng, type ActionValueFunction, type EncodedState, type Rng, type Transition } from '../core/types';
 import { QTable } from '../q-table/q-table';
+import { generalStateKey } from '../state/observation-encoder';
 
 export interface QLearningHyperparameters {
   /** α – learning rate. */
@@ -71,8 +72,19 @@ export class QLearningAgent {
   }
 
   /** ε-greedy selection. With explore=false the greedy (evaluation) policy is used. */
+  /**
+   * The key the policy answers for: the state itself when it was learned at this place, otherwise its general
+   * situation (same surroundings anywhere in the level).
+   */
+  resolve(state: EncodedState | string): string {
+    const key = typeof state === 'string' ? state : state.key;
+    if (this.q.visits(key) > 0) return key;
+    const general = generalStateKey(key);
+    return general !== key && this.q.visits(general) > 0 ? general : key;
+  }
+
   selectAction(state: EncodedState | string, explore = true): PolicyDecision {
-    const qValues = this.q.values(state);
+    const qValues = this.q.values(this.resolve(state));
     if (explore && this.rng() < this.epsilon) {
       const idx = Math.floor(this.rng() * this.actions.size);
       return { actionIndex: idx, actionId: this.actions.idAt(idx), explored: true, qValues };
@@ -84,9 +96,16 @@ export class QLearningAgent {
   /** Apply one Q-learning update. Returns the TD error. */
   learn(t: Pick<Transition, 'stateKey' | 'actionId' | 'reward' | 'nextStateKey' | 'done'>): number {
     const a = this.actions.indexOf(t.actionId);
-    const future = t.done ? 0 : Math.max(...this.q.values(t.nextStateKey));
+    const future = t.done ? 0 : Math.max(...this.q.values(this.resolve(t.nextStateKey)));
     const target = t.reward + this.hp.discountFactor * future;
     this.updates++;
+    // Every transition also teaches the general situation (without position), the fallback for unseen places.
+    const general = generalStateKey(t.stateKey);
+    if (general !== t.stateKey) {
+      const gNext = generalStateKey(t.nextStateKey);
+      const gFuture = t.done ? 0 : Math.max(...this.q.values(this.q.visits(gNext) > 0 ? gNext : this.resolve(t.nextStateKey)));
+      this.q.update(general, a, t.reward + this.hp.discountFactor * gFuture, this.hp.learningRate);
+    }
     return this.q.update(t.stateKey, a, target, this.hp.learningRate);
   }
 
@@ -95,7 +114,8 @@ export class QLearningAgent {
     return this.epsilon;
   }
 
-  confidence(state: EncodedState | string): PolicyConfidence {
+  confidence(input: EncodedState | string): PolicyConfidence {
+    const state = this.resolve(input);
     const visits = this.q.visits(state);
     if (visits === 0) {
       return { known: false, bestActionId: null, bestValue: 0, margin: 0, visits: 0, bestVisits: 0 };

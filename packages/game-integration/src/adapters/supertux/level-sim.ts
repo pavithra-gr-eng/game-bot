@@ -1,5 +1,5 @@
 import type { GameEntity, GameEvent, GameObservation } from '@gaa/shared';
-import { BADGUYS, TILE, terrainObstacles, terrainProfile, UNSTOMPABLE, type LevelModel } from './level';
+import { BADGUYS, TILE, terrainObstacles, terrainProfile, UNSTOMPABLE, type LevelModel, type LevelPlatform } from './level';
 import { TileFlag } from './tileset';
 
 /**
@@ -37,6 +37,12 @@ const FRICTION = 600;
 const JUMP_V = 520;
 const RUN_JUMP_V = 580;
 const STOMP_BOUNCE = 300;
+const TRAMPOLINE_V = 650;
+const TRAMPOLINE_HIGH_V = 900;
+const ICE_FRICTION = 0.15;
+const WATER_GRAVITY = 300;
+const WATER_MAX_FALL = 150;
+const SWIM_V = 260;
 const ENEMY_SPEED = 80;
 const W = 31;
 const H = 31;
@@ -82,12 +88,41 @@ export class SuperTuxLevelSim {
   private finished: 'success' | 'failure' | undefined;
   private readonly goalX: number;
   private readonly bottom: number;
+  private readonly trampolines: Array<{ x: number; y: number }>;
 
   constructor(readonly levelId: string, readonly model: LevelModel, o: LevelSimOptions = {}) {
     this.stepMs = o.stepMs ?? 250;
     this.randomStartProb = o.randomStartProb ?? 0;
     this.goalX = model.goalX ?? (model.widthTiles - 3) * TILE;
     this.bottom = model.heightTiles * TILE;
+    this.trampolines = model.entities.filter((e) => e.type === 'trampoline').map((e) => ({ x: e.px.x, y: e.px.y }));
+  }
+
+  /** Platform top-left at simulation time t (seconds), following its path like SuperTux's path walker. */
+  private platformAt(p: LevelPlatform, t: number): { x: number; y: number } {
+    const n = p.nodes;
+    if (!p.running || n.length === 1) return n[0];
+    const legs: Array<[number, number]> = [];
+    for (let i = 0; i < n.length - 1; i++) legs.push([i, i + 1]);
+    if (p.mode === 'circular') legs.push([n.length - 1, 0]);
+    if (p.mode === 'pingpong') for (let i = n.length - 1; i > 0; i--) legs.push([i, i - 1]);
+    const total = legs.reduce((a, [i]) => a + Math.max(0.05, n[i].time), 0);
+    let rem = p.mode === 'oneshot' ? Math.min(t, total) : t % total;
+    for (const [i, j] of legs) {
+      const d = Math.max(0.05, n[i].time);
+      if (rem <= d) { const f = rem / d; return { x: n[i].x + (n[j].x - n[i].x) * f, y: n[i].y + (n[j].y - n[i].y) * f }; }
+      rem -= d;
+    }
+    return n[p.mode === 'oneshot' ? n.length - 1 : 0];
+  }
+
+  /** Platform Tux stands on (feet on its top surface), if any. */
+  private platformUnder(t: number): { p: LevelPlatform; at: { x: number; y: number } } | undefined {
+    for (const p of this.model.platforms ?? []) {
+      const at = this.platformAt(p, t);
+      if (this.x + W > at.x && this.x < at.x + p.w && Math.abs(this.y + H - at.y) < 3) return { p, at };
+    }
+    return undefined;
   }
 
   /** Suggested episode length: enough steps to walk the whole level about 1.6 times. */
@@ -107,7 +142,11 @@ export class SuperTuxLevelSim {
     this.vx = 0; this.vy = 0; this.jumpHeld = false; this.jumping = false; this.facing = 'right';
     this.collected = new Set(); this.passedCheckpoints = new Set(); this.tick = 0; this.finished = undefined;
     const start = this.randomStartProb > 0 && this.rng() < this.randomStartProb ? this.randomStart() : undefined;
-    if (start) { this.x = start.x; this.y = start.y; } else { this.x = this.model.spawn.x; this.y = this.model.spawn.y - H; this.dropToGround(); }
+    if (start) { this.x = start.x; this.y = start.y; } else {
+      // Evaluation runs start a few pixels apart (by seed) so a policy must work from slightly different positions.
+      this.x = this.model.spawn.x + (((options?.seed ?? 1) * 7919) % 5);
+      this.y = this.model.spawn.y - H; this.dropToGround();
+    }
     this.enemies = this.model.entities
       .filter((e) => BADGUYS[e.type])
       .map((e) => ({
@@ -158,13 +197,18 @@ export class SuperTuxLevelSim {
    * Find a sequence of actions that finishes the level from the real start (beam search over the deterministic
    * simulator, furthest progress first). Returns the best sequence found and whether it reaches the goal.
    */
-  async planRoute(actions: string[], o: { beamWidth?: number; maxSteps?: number } = {}): Promise<{ actions: string[]; success: boolean; progress: number }> {
+  async planRoute(actions: string[], o: { beamWidth?: number; maxSteps?: number; seed?: number } = {}): Promise<{ actions: string[]; success: boolean; progress: number }> {
     const beam = o.beamWidth ?? 300;
     const maxSteps = o.maxSteps ?? this.maxSteps;
     await this.reset({ seed: 1 });
     type Node = { snap: SimSnapshot; path: string[]; score: number };
     let frontier: Node[] = [{ snap: this.snapshot(), path: [], score: this.x }];
     let best: Node = frontier[0];
+    // Areas (3x3-tile cells) reached so far: candidates entering a new area are kept even when they are not the
+    // furthest right, so routes that go down a shaft, up via a trampoline or briefly left are explored too.
+    const seen = new Set<string>();
+    const cell = (s: SimSnapshot) => `${Math.floor(s.x / 96)},${Math.floor(s.y / 96)}`;
+    const rng = mulberry32(o.seed ?? 7);
     for (let step = 0; step < maxSteps && frontier.length; step++) {
       const next = new Map<string, Node>();
       for (const n of frontier) {
@@ -181,7 +225,14 @@ export class SuperTuxLevelSim {
           if (!old || old.score < score) next.set(key, { snap: this.snapshot(), path, score });
         }
       }
-      frontier = [...next.values()].sort((a, b) => b.score - a.score).slice(0, beam);
+      const all = [...next.values()].sort((a, b) => b.score - a.score);
+      const keep = all.slice(0, Math.ceil(beam * 0.5));
+      const rest = all.slice(keep.length);
+      const novel = rest.filter((n) => !seen.has(cell(n.snap)));
+      for (const n of novel) { if (keep.length >= beam * 0.8) break; keep.push(n); }
+      while (keep.length < beam && rest.length) keep.push(rest.splice(Math.floor(rng() * rest.length), 1)[0]);
+      for (const n of keep) seen.add(cell(n.snap));
+      frontier = keep;
       if (frontier[0] && frontier[0].snap.x > best.snap.x) best = frontier[0];
     }
     const span = Math.max(1, this.goalX - this.model.spawn.x);
@@ -191,17 +242,28 @@ export class SuperTuxLevelSim {
   // ── Tux ─────────────────────────────────────────────────────────────────
   private updateTux(c: { dir: -1 | 0 | 1; jump: boolean; run: boolean }, pressJump: boolean, events: GameEvent[]): void {
     const max = c.run ? RUN_MAX : WALK_MAX;
+    const t = this.tick * DT;
+    // Ride a moving platform: move with it.
+    const riding = this.onGround ? this.platformUnder(t - DT) : undefined;
+    if (riding) { const now = this.platformAt(riding.p, t); this.x += now.x - riding.at.x; this.y += now.y - riding.at.y; }
+    const inWater = (this.attr(Math.floor((this.x + W / 2) / TILE), Math.floor((this.y + H / 2) / TILE)) & TileFlag.WATER) !== 0;
+    const onIce = this.onGround && this.rowHits(this.x, Math.floor((this.y + H + 1) / TILE), TileFlag.ICE);
     if (c.dir) {
       this.facing = c.dir > 0 ? 'right' : 'left';
       if (Math.sign(this.vx) === -c.dir) this.vx += c.dir * TURN_ACCEL * DT;
       else if (Math.abs(this.vx) < WALK_KICK) this.vx = c.dir * WALK_KICK;
-      else this.vx += c.dir * (c.run ? ACCEL_RUN : ACCEL_WALK) * DT;
+      else this.vx += c.dir * (c.run ? ACCEL_RUN : ACCEL_WALK) * (onIce ? 0.5 : 1) * DT;
       if (Math.abs(this.vx) > max) this.vx = Math.sign(this.vx) * Math.max(max, Math.abs(this.vx) - FRICTION * DT);
     } else {
-      const f = Math.min(Math.abs(this.vx), FRICTION * DT);
+      const f = Math.min(Math.abs(this.vx), FRICTION * (onIce ? ICE_FRICTION : 1) * DT);
       this.vx -= Math.sign(this.vx) * f;
     }
-    if (pressJump && this.onGround) {
+    if (inWater) {
+      // Swimming: jump strokes upwards, slow sinking otherwise.
+      if (c.jump) this.vy = -SWIM_V;
+      this.vy = Math.min(WATER_MAX_FALL, this.vy + WATER_GRAVITY * DT);
+      this.jumping = false;
+    } else if (pressJump && this.onGround) {
       this.vy = -(Math.abs(this.vx) >= RUN_MAX - 20 ? RUN_JUMP_V : JUMP_V);
       this.onGround = false;
       this.jumping = true;
@@ -209,11 +271,14 @@ export class SuperTuxLevelSim {
       this.vy = 0; // releasing jump early cuts the jump, as in SuperTux
       this.jumping = false;
     }
-    this.vy = Math.min(MAX_FALL, this.vy + GRAVITY * DT);
+    if (!inWater) this.vy = Math.min(MAX_FALL, this.vy + GRAVITY * DT);
 
-    // Horizontal move with wall collision.
+    // Horizontal move with wall collision (slopes are walked up instead of blocking).
     const nx = this.x + this.vx * DT;
-    if (this.boxHits(nx, this.y, TileFlag.SOLID)) {
+    if (this.boxHits(nx, this.y, TileFlag.SOLID) && this.onGround && this.boxHits(nx, this.y, TileFlag.SLOPE) && !this.boxHits(nx, this.y - TILE, TileFlag.SOLID)) {
+      const feetRow = Math.floor((this.y + H) / TILE);
+      this.x = nx; this.y = feetRow * TILE - H - 0.01;
+    } else if (this.boxHits(nx, this.y, TileFlag.SOLID)) {
       this.x = this.vx > 0 ? Math.floor((nx + W) / TILE) * TILE - W - 0.01 : Math.floor(nx / TILE + 1) * TILE + 0.01;
       if (this.boxHits(this.x, this.y, TileFlag.SOLID)) this.x = nx - this.vx * DT; // fallback: stay
       this.vx = 0;
@@ -226,7 +291,16 @@ export class SuperTuxLevelSim {
       const footBefore = this.y + H;
       const row = Math.floor((ny + H) / TILE);
       const landable = this.rowHits(this.x, row, TileFlag.SOLID) || (footBefore <= row * TILE + 0.5 && this.rowHits(this.x, row, TileFlag.UNISOLID));
-      if (landable) { this.y = row * TILE - H - 0.01; this.vy = 0; this.onGround = true; this.jumping = false; }
+      // Moving platforms and trampolines are one-way surfaces landed on from above.
+      let plat: number | undefined;
+      for (const p of this.model.platforms ?? []) {
+        const at = this.platformAt(p, t);
+        if (this.x + W > at.x && this.x < at.x + p.w && footBefore <= at.y + 2 && ny + H >= at.y) plat = plat === undefined ? at.y : Math.min(plat, at.y);
+      }
+      const tramp = this.trampolines.find((tp) => this.x + W > tp.x && this.x < tp.x + 32 && footBefore <= tp.y + 4 && ny + H >= tp.y);
+      if (tramp) { this.y = tramp.y - H - 0.01; this.vy = -(c.jump ? TRAMPOLINE_HIGH_V : TRAMPOLINE_V); this.onGround = false; this.jumping = c.jump; }
+      else if (plat !== undefined && (!landable || plat <= row * TILE)) { this.y = plat - H - 0.01; this.vy = 0; this.onGround = true; this.jumping = false; }
+      else if (landable) { this.y = row * TILE - H - 0.01; this.vy = 0; this.onGround = true; this.jumping = false; }
       else { this.y = ny; this.onGround = false; }
     } else {
       if (this.boxHits(this.x, ny, TileFlag.SOLID)) { this.y = Math.floor(ny / TILE + 1) * TILE + 0.01; this.vy = 0; this.jumping = false; }
@@ -331,7 +405,9 @@ export class SuperTuxLevelSim {
     for (let tx = Math.floor(x / TILE); tx <= Math.floor((x + W) / TILE); tx++) if (this.attr(tx, row) & flags) return true;
     return false;
   }
-  private grounded(): boolean { return this.rowHits(this.x, Math.floor((this.y + H + 1) / TILE), TileFlag.SOLID | TileFlag.UNISOLID); }
+  private grounded(): boolean {
+    return this.rowHits(this.x, Math.floor((this.y + H + 1) / TILE), TileFlag.SOLID | TileFlag.UNISOLID) || !!this.platformUnder(this.tick * DT);
+  }
   private dropToGround(): void {
     for (let i = 0; i < 2000 && !this.grounded() && this.y < this.bottom; i++) this.y += 1;
   }

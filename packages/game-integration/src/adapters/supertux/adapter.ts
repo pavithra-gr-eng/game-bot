@@ -97,7 +97,7 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
 
   getLearningHints(): LearningHints {
     // Walking tops out at ~7.2 tiles/s, running at 10 tiles/s.
-    return { unit: 1, runSpeed: 8.5, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_OBSERVE_MS };
+    return { unit: 1, runSpeed: 8.5, positionTiles: { x: 2, y: 3 }, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_OBSERVE_MS };
   }
 
   // ── Lifecycle (attach only) ─────────────────────────────────────────────

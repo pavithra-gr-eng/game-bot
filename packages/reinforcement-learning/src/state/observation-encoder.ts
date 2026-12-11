@@ -23,6 +23,12 @@ export interface ObservationEncoderOptions {
    * (stop / walk / run) is added: long jumps need a run-up.
    */
   runSpeed?: number;
+  /**
+   * Where the player is, in buckets of this many tiles (x, y). Adds `pos_x` / `pos_y` features so places that look
+   * alike (same nearby terrain and enemies) but need different moves are told apart. Position features are
+   * optional refinements: {@link generalStateKey} removes them, and policies fall back to the general key.
+   */
+  positionTiles?: { x: number; y: number };
 }
 
 type Bucket = 'none' | 'near' | 'mid' | 'far';
@@ -31,7 +37,7 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
   readonly id = 'observation-features';
   /** v2: what the threat ahead is (stompable or not), gap width, wall height and player speed. */
   readonly version = 2;
-  private readonly o: Required<Omit<ObservationEncoderOptions, 'runSpeed'>> & { runSpeed?: number };
+  private readonly o: Required<Omit<ObservationEncoderOptions, 'runSpeed' | 'positionTiles'>> & Pick<ObservationEncoderOptions, 'runSpeed' | 'positionTiles'>;
 
   constructor(options: ObservationEncoderOptions = {}) {
     this.o = {
@@ -41,6 +47,7 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
       farTiles: options.farTiles ?? 5,
       sameLevelTiles: options.sameLevelTiles ?? 1.5,
       runSpeed: options.runSpeed,
+      positionTiles: options.positionTiles,
     };
   }
 
@@ -89,6 +96,10 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
       : 0;
     const collectible = nearestHorizontal(obs.entities, ['collectible', 'powerup'], p.position.x, 1, u, () => true);
     features.itemAhead = collectible !== null && collectible <= this.o.midTiles ? 1 : 0;
+    if (this.o.positionTiles) {
+      features[`${POSITION_PREFIX}x`] = Math.floor(p.position.x / u / this.o.positionTiles.x);
+      features[`${POSITION_PREFIX}y`] = Math.floor(p.position.y / u / this.o.positionTiles.y);
+    }
     // Ground shape ahead, when the adapter reports it: pit / down / flat / step / high / wall per probed column.
     obs.terrain?.forEach((h, i) => { features[`t${i + 1}`] = terrainBucket(h); });
     return this.finish(features);
@@ -145,6 +156,15 @@ function nearestEntity(
     if (best === null || dist < best.dist) best = { dist, entity: e };
   }
   return best;
+}
+
+/** Feature-name prefix of position refinements (removed by generalStateKey). */
+export const POSITION_PREFIX = 'pos_';
+
+/** The state key without position refinements: the general situation, shared by every place that looks alike. */
+export function generalStateKey(key: string): string {
+  if (!key.includes(POSITION_PREFIX)) return key;
+  return key.split('|').filter((p) => !p.startsWith(POSITION_PREFIX)).join('|');
 }
 
 function terrainBucket(h: number | null): string {

@@ -104,7 +104,7 @@ export async function trainLevelOffline(o: OfflineTrainOptions): Promise<Offline
   const evaluationInterval = o.evaluationInterval ?? 50;
   const config: TrainingConfigDTO = {
     learningRate: hp.learningRate, discountFactor: hp.discountFactor, epsilonStart: hp.epsilonStart, epsilonMin: hp.epsilonMin, epsilonDecay: hp.epsilonDecay,
-    maxEpisodes, maxStepsPerEpisode: o.maxStepsPerEpisode, evaluationInterval, evaluationEpisodes: 3,
+    maxEpisodes, maxStepsPerEpisode: o.maxStepsPerEpisode, evaluationInterval, evaluationEpisodes: 5,
     targetSuccessRate: criteria.targetSuccessRate, minConsistency: criteria.minConsistency, requiredPassingEvaluations: criteria.requiredPassingEvaluations, patience: criteria.patience,
   };
   const run = memory.createTrainingRun({ gameId, levelId, config, startEpisode: 0, resumedFrom: base?.id });
@@ -115,7 +115,7 @@ export async function trainLevelOffline(o: OfflineTrainOptions): Promise<Offline
   const result = await runTrainingSession({
     env: o.env, evalEnv: o.evalEnv, agent, encoder: o.encoder,
     reward: (prev, next) => o.reward.compute(prev, next).total,
-    levelId, maxStepsPerEpisode: o.maxStepsPerEpisode, evaluationInterval, evaluationEpisodes: 3, criteria,
+    levelId, maxStepsPerEpisode: o.maxStepsPerEpisode, evaluationInterval, evaluationEpisodes: 5, criteria,
     progressOf: o.progressOf, signal: o.signal,
     onTransition: () => { aiTransitions++; },
     onEpisode: async (episode, r, epsilon) => {

@@ -35,7 +35,7 @@ export class GameSessionManager {
         gameId,
         adapter,
         manifest: adapter.getManifest(),
-        encoder: new ObservationStateEncoder({ unit: hints.unit ?? 1, runSpeed: hints.runSpeed }),
+        encoder: new ObservationStateEncoder({ unit: hints.unit ?? 1, runSpeed: hints.runSpeed, positionTiles: hints.positionTiles }),
         reward: new RewardFunction({ unit: hints.unit ?? 1, ...(hints.rewards ?? {}) }),
         lastObservation: null,
       };

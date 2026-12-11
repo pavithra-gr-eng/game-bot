@@ -147,6 +147,8 @@ export interface LearningHints {
   unit?: number;
   /** Player speed (units per second) from which the player counts as running (adds a speed feature to the RL state). */
   runSpeed?: number;
+  /** Position buckets (tiles) that refine RL states per place in the level (see ObservationEncoderOptions). */
+  positionTiles?: { x: number; y: number };
   /** Reward overrides keyed by RewardConfig field names. */
   rewards?: Record<string, number>;
   maxStepsPerEpisode?: number;

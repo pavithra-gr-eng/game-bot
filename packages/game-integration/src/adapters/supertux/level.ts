@@ -41,6 +41,9 @@ export const BADGUYS: Record<string, { kind: EntityKind; behaviour: string }> = 
 /** Badguys that cannot be stomped: touching them from any side hurts Tux (jump over or avoid them). */
 export const UNSTOMPABLE = new Set(['spiky', 'sspiky', 'igel', 'kugelblitz', 'stalactite', 'iceflame', 'flame', 'ghostflame', 'yeti', 'fish']);
 
+/** Level objects that are solid one-tile blocks (placed as objects, not tiles). */
+const SOLID_OBJECTS = new Set(['unstable_tile', 'weak_block', 'bonusblock', 'infoblock', 'smartblock', 'brick']);
+
 /** Object names of tiles converted to objects by the game (from the tileset's object-name). */
 const TILE_OBJECTS: Record<string, { kind: EntityKind; type: string; solid?: boolean }> = {
   coin: { kind: 'collectible', type: 'coin' },
@@ -87,6 +90,36 @@ export interface LevelModel {
   layers: Array<{ z: number; width: number; height: number; ids: Uint32Array }>;
   /** Static decoration images (billboards, signs) drawn at fixed world positions: image path relative to the data dir. */
   decals: Array<{ x: number; y: number; z: number; image: string }>;
+  /** Moving (or switch-started) platforms: a one-way surface following a path. */
+  platforms: LevelPlatform[];
+}
+
+export interface LevelPlatform {
+  id: string;
+  /** Path nodes (top-left of the platform, world pixels) and seconds to travel to the next node. */
+  nodes: Array<{ x: number; y: number; time: number }>;
+  mode: 'circular' | 'pingpong' | 'oneshot';
+  /** false: waits at its first node until a switch or script starts it. */
+  running: boolean;
+  w: number;
+  h: number;
+}
+
+function pathNodes(p: SList | undefined): { nodes: LevelPlatform['nodes']; mode: LevelPlatform['mode'] } | undefined {
+  if (!p) return undefined;
+  const inner = child(p, 'path') ?? p;
+  const nodes = children(inner, 'node').map((n) => ({ x: numProp(n, 'x'), y: numProp(n, 'y'), time: numProp(n, 'time', 1) }));
+  if (!nodes.length) return undefined;
+  const m = String(prop(inner, 'mode') ?? 'circular');
+  return { nodes, mode: m === 'pingpong' ? 'pingpong' : m === 'oneshot' ? 'oneshot' : 'circular' };
+}
+
+/** Platform size from its sprite name (SuperTux platform sprites). */
+function platformSize(sprite: string): { w: number; h: number } {
+  if (/vertical/.test(sprite)) return { w: 32, h: 96 };
+  if (/five|5/.test(sprite)) return { w: 160, h: 32 };
+  if (/small|two|2/.test(sprite)) return { w: 64, h: 32 };
+  return { w: 96, h: 32 };
 }
 
 /** Decode SuperTux run-length encoded tiles: a negative number -k followed by v means v repeated k times. */
@@ -190,6 +223,13 @@ export function parseLevel(src: string, tileset: Tileset, file = ''): LevelModel
     }
   }
 
+  // Block objects Tux stands on or bumps into (crumbling floors, breakable and bonus blocks): solid in the collision grid.
+  for (const o of sector.items) {
+    if (o.t !== 'list' || !SOLID_OBJECTS.has(head(o) ?? '')) continue;
+    const tx = Math.floor(numProp(o, 'x', NaN) / TILE), ty = Math.floor(numProp(o, 'y', NaN) / TILE);
+    if (Number.isFinite(tx) && Number.isFinite(ty) && tx >= 0 && ty >= 0 && tx < widthTiles && ty < heightTiles) attrs[ty * widthTiles + tx] |= TileFlag.SOLID;
+  }
+
   // Tile-derived entities: coins, hazards (spikes/fire), bonus blocks, goal tiles.
   const ids = new Set(entities.map((e) => e.id));
   for (let ty = 0; ty < heightTiles; ty++) {
@@ -231,7 +271,18 @@ export function parseLevel(src: string, tileset: Tileset, file = ''): LevelModel
     }
   }
 
-  return { name, file, widthTiles, heightTiles, spawn, goalX, attrs, entities, badguyNames, solidTileIds, layers, decals };
+  // Moving platforms (path given inline or by reference to a named path object).
+  const namedPaths = new Map<string, SList>();
+  for (const o of sector.items) if (o.t === 'list' && head(o) === 'path' && typeof prop(o, 'name') === 'string') namedPaths.set(String(prop(o, 'name')), o);
+  const platforms: LevelPlatform[] = [];
+  for (const o of children(sector, 'platform')) {
+    const ref = prop(o, 'path-ref');
+    const path = pathNodes(typeof ref === 'string' ? namedPaths.get(ref) : child(o, 'path'));
+    if (!path) continue;
+    platforms.push({ id: `platform_${platforms.length}`, ...path, running: prop(o, 'running') !== false, ...platformSize(String(prop(o, 'sprite') ?? '')) });
+  }
+
+  return { name, file, widthTiles, heightTiles, spawn, goalX, attrs, entities, badguyNames, solidTileIds, layers, decals, platforms };
 }
 
 export function loadLevel(path: string, tileset: Tileset): LevelModel {
