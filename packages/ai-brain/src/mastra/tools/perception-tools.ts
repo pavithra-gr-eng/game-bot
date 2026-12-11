@@ -35,11 +35,15 @@ export const perceiveSituationTool = createTool({
 
 export const captureFrameTool = createTool({
   id: 'capture-game-frame',
-  description: 'Capture a screenshot/frame of the running game (text frames for the mock adapter).',
+  description: 'Capture a frame of the running game. Text frames (mock adapter) are returned as text; image screenshots are NOT returned (too large for the model) — use perceive-situation, which reads the latest screenshot for you.',
   inputSchema: z.object({ gameId: z.string() }),
-  outputSchema: z.object({ available: z.boolean(), format: z.string().optional(), data: z.string().optional() }),
+  outputSchema: z.object({ available: z.boolean(), format: z.string().optional(), data: z.string().optional(), note: z.string().optional() }),
   execute: async ({ gameId }, ctx) => {
     const frame = await brainDeps(ctx).game.captureFrame(gameId);
-    return frame ? { available: true, format: frame.format, data: frame.data } : { available: false };
+    if (!frame) return { available: false };
+    // Raw image data (base64 PNG of a full-HD window ≈ 500k tokens) overflowed the LLM context window.
+    if (frame.format !== 'text') return { available: true, format: frame.format, note: 'Screenshot captured, but image data is not sent to the model. Call perceive-situation for what is on screen.' };
+    const MAX = 4000;
+    return { available: true, format: frame.format, data: frame.data.length > MAX ? `${frame.data.slice(0, MAX)}\n…(truncated)` : frame.data };
   },
 });
