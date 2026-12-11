@@ -28,7 +28,7 @@ export interface CameraState {
 export interface PerceivedScene {
   recognised: boolean;
   camera?: CameraState;
-  tux?: { x: number; y: number; action: string; big: boolean; score: number };
+  tux?: { x: number; y: number; action: string; big: boolean; score: number; /** Not matched in this frame: last seen position. */ coasted?: boolean };
   enemies: Array<{ id: string; type: string; x: number; y: number; score: number }>;
   coinsSeen: string[];
   coinsMissing: string[];
@@ -75,7 +75,7 @@ const COIN_MAX_SCORE = 45;
 
 interface TrackState {
   camera?: CameraState;
-  tux?: { x: number; y: number; action?: string; big?: boolean; score?: number; seenAt?: number };
+  tux?: { x: number; y: number; action?: string; big?: boolean; score?: number; seenAt?: number; dx?: number; dy?: number; missed?: number };
   /** Last full-screen Tux re-search (it is slow on large windows, so it is rate-limited while tracking). */
   tuxRescanAt?: number;
   enemies: Map<string, { x: number; y: number }>;
@@ -402,7 +402,7 @@ export class SuperTuxPerception {
     // at those spots only. While tracking, only Tux's current form; to (re)acquire him, the common forms.
     const power = tr.tux?.action?.split('-')[0];
     const forms = power && power !== 'gameover' ? power : '(?:small|big|fire|ice)';
-    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|walk|jump)-(left|right)$`).test(a.name), camera.scale, { maxFrames: tr.tux ? 40 : 2 });
+    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|walk|run|jump|fall)-(left|right)$`).test(a.name), camera.scale, { maxFrames: tr.tux ? 40 : 2 });
     const fineT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|scratch|walk|run|jump|fall|skid|duck)-(left|right)$`).test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 40 });
     const region = tr.tux
       ? (() => { const p = toScreen(tr.tux!.x, tr.tux!.y); return { x0: p.x - 140, y0: p.y - 140, x1: p.x + 140, y1: p.y + 140 }; })()
@@ -418,14 +418,23 @@ export class SuperTuxPerception {
         }
       }
       spots.sort((p, q) => p.score - q.score);
+      // While tracking, also where Tux should be by his last motion (fast running frames match only at the exact
+      // pixel, which the coarse grid can miss): searched first, in a wider window.
+      if (tr.tux) {
+        const n = (tr.tux.missed ?? 0) + 1;
+        const hb = fineT.find((t) => t.action.name === tr!.tux!.action)?.action.hitbox ?? fineT[0]?.action.hitbox ?? { x: 0, y: 0 };
+        const p = toScreen(tr.tux.x + (tr.tux.dx ?? 0) * n - hb.x, tr.tux.y + (tr.tux.dy ?? 0) * n - hb.y);
+        if (p.x > reg.x0 - 40 && p.x < reg.x1 + 40) spots.unshift({ x: Math.round(p.x), y: Math.round(p.y), score: -1, wide: true } as any);
+      }
       // Stage 2: every pose, ±4 px around each spot, all samples.
       const out: Cand[] = [];
-      for (const sp of spots.slice(0, tr.tux ? 2 : 6)) {
+      for (const sp of spots.slice(0, tr.tux ? 3 : 6) as Array<{ x: number; y: number; wide?: boolean }>) {
+        const R = sp.wide ? 14 : 6;
         let best: { x: number; y: number; score: number; t: (typeof fineT)[number] } | undefined;
         // Each pose: a step-2 grid, then ±1 px around its own best (poses peak at slightly different offsets).
         for (const t of fineT) {
           let tb: { x: number; y: number; score: number } | undefined;
-          for (let dy = -6; dy <= 6; dy += 2) for (let dx = -6; dx <= 6; dx += 2) {
+          for (let dy = -R; dy <= R; dy += 2) for (let dx = -R; dx <= R; dx += 2) {
             const sc: number = nccScore(scr, t, sp.x + dx, sp.y + dy, 80) * 100;
             if (!tb || sc < tb.score) tb = { x: sp.x + dx, y: sp.y + dy, score: sc };
           }
@@ -473,11 +482,13 @@ export class SuperTuxPerception {
     if (tr.staticSeen.size > 500) tr.staticSeen.clear();
     if (pick) {
       scene.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score };
-      tr.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score, seenAt: Date.now() };
+      const prev = tr.tux, gap = (prev?.missed ?? 0) + 1;
+      tr.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score, seenAt: Date.now(), dx: prev ? (pick.wx - prev.x) / gap : 0, dy: prev ? (pick.wy - prev.y) / gap : 0, missed: 0 };
     } else if (tr.tux?.seenAt && Date.now() - tr.tux.seenAt <= TUX_COAST_MS) {
       // Not matched this frame (idle animation pose, an enemy or effect in front of him) but seen moments ago while
       // the camera is still locked: keep his last position rather than reporting "no level on screen".
-      scene.tux = { x: tr.tux.x, y: tr.tux.y, action: tr.tux.action ?? 'small-stand-right', big: !!tr.tux.big, score: tr.tux.score ?? TUX_MAX_SCORE };
+      scene.tux = { x: tr.tux.x, y: tr.tux.y, action: tr.tux.action ?? 'small-stand-right', big: !!tr.tux.big, score: tr.tux.score ?? TUX_MAX_SCORE, coasted: true };
+      tr.tux.missed = (tr.tux.missed ?? 0) + 1;
     } else tr.tux = undefined;
     const t2 = Date.now();
     scene.timings.tuxMs = t2 - t1;

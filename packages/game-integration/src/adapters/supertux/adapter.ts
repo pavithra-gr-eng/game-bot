@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { conflict, createLogger, type ActionSource, type FrameCapture, type GameEntity, type GameEvent, type GameManifest, type GameObservation, type InputBinding, type WindowInfo } from '@gaa/shared';
 import { BaseAdapterSupport } from '../base-adapter';
 import type { AdapterCapabilities, GameAdapter, GameAdapterFactory, HumanInputSample, LaunchOptions, LearningHints, MenuCommand } from '../../interfaces/game-adapter';
@@ -19,6 +21,20 @@ export const SUPERTUX_OBSERVE_MS = 150;
 const CAPTURE_REUSE_MS = 100;
 /** While no level is recognised, look for which level is on screen at most this often. */
 const IDENTIFY_EVERY_MS = 2500;
+
+/**
+ * Process ids of isolated automated SuperTux test instances (data/isolated-test/test-pids.json, found from the working
+ * directory upwards, or GAA_ISOLATED_TEST_PIDS_FILE). Their windows are never attached to or learned from as human play.
+ */
+export function isolatedTestPids(): Set<number> {
+  const files = process.env.GAA_ISOLATED_TEST_PIDS_FILE ? [process.env.GAA_ISOLATED_TEST_PIDS_FILE] : [];
+  for (let d = process.cwd(), i = 0; i < 6; i++, d = dirname(d)) files.push(join(d, 'data', 'isolated-test', 'test-pids.json'));
+  const out = new Set<number>();
+  for (const f of files) {
+    try { for (const p of JSON.parse(readFileSync(f, 'utf8')).pids ?? []) out.add(Number(p)); } catch { /* none */ }
+  }
+  return out;
+}
 
 export interface SuperTuxAdapterOptions {
   install: SuperTuxInstall;
@@ -103,7 +119,9 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
   // ── Lifecycle (attach only) ─────────────────────────────────────────────
   private async findWindow(): Promise<NativeWindow | undefined> {
     const wins = await this.bridge.listWindows({ title: 'SuperTux' });
-    return wins.find((w) => w.className === 'SDL_app' && w.width > 0 && (this.o.attachPid === undefined || w.pid === this.o.attachPid));
+    // Isolated automated test instances (scripts/supertux/isolated) are never the player's game: never observe them.
+    const test = isolatedTestPids();
+    return wins.find((w) => w.className === 'SDL_app' && w.width > 0 && !test.has(w.pid) && (this.o.attachPid === undefined || w.pid === this.o.attachPid));
   }
 
   /** Attach to the player's running SuperTux. The game is never started from here: the player starts it. */

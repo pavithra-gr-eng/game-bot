@@ -22,18 +22,31 @@ export interface LevelSimOptions {
    * probability), so long levels are covered quickly. Evaluation uses 0 (always the real spawn).
    */
   randomStartProb?: number;
+  /** Physics calibration: no enemies. */
+  noEnemies?: boolean;
 }
 
-const DT = 1 / 60;
+// Player physics measured frame by frame in the real game (SuperTux 0.7, isolated test instance,
+// scripts/supertux/isolated/calibrate.mts): one logic frame is 0.015 s.
+const DT = 0.015;
 const GRAVITY = 1000;
+/** Rising with the jump key released (short hop): gravity is three times stronger. */
+const JUMP_CUT_GRAVITY = 3000;
 const MAX_FALL = 1000;
+/** Below this speed Tux accelerates at WALK_ACCEL; above, at RUN_ACCEL; jumps above it are higher. */
 const WALK_MAX = 230;
+/** Top speed (the action key makes no difference in 0.7). */
 const RUN_MAX = 320;
+/** Pressing a direction below this speed sets it at once (also when turning around). */
 const WALK_KICK = 100;
 const ACCEL_WALK = 300;
 const ACCEL_RUN = 400;
-const TURN_ACCEL = 900;
-const FRICTION = 600;
+const OVERSPEED_DECEL = 100;
+/** Turning around: WALK_ACCEL x 2 (ground and air); on the ground the first frame of a skid (above SKID_SPEED) is x 2.5. */
+const SKID_SPEED = 200;
+const SKID_TIME = 0.3;
+/** Releasing the keys: WALK_ACCEL x 1.5, on the ground and in the air; on the ground Tux stops below WALK_KICK. */
+const FRICTION = 450;
 const JUMP_V = 520;
 const RUN_JUMP_V = 580;
 const STOMP_BOUNCE = 300;
@@ -44,11 +57,24 @@ const WATER_GRAVITY = 300;
 const WATER_MAX_FALL = 150;
 const SWIM_V = 260;
 const ENEMY_SPEED = 80;
+/** Enemies start moving once within this distance of Tux or of the camera centre (as in SuperTux). */
+const ACTIVATE_X = 1280;
+const ACTIVATE_Y = 800;
+/** The game's view (1280x720 logical pixels at scale 1). */
+const VIEW_W = 1280;
+const VIEW_H = 720;
 const W = 31;
 const H = 31;
 const NO_STOMP = UNSTOMPABLE;
 /** Enemies that stay where they are (or only bob / jump in place). */
-const STATIC_ENEMIES = new Set(['jumpy', 'flyingsnowball', 'zeekling', 'owl', 'skydive', 'stalactite', 'iceflame', 'flame', 'ghostflame', 'yeti', 'fish']);
+const STATIC_ENEMIES = new Set(['flyingsnowball', 'zeekling', 'owl', 'skydive', 'stalactite', 'iceflame', 'flame', 'ghostflame', 'yeti', 'fish']);
+/** Bosses: their levels have no goal; they end when the boss is defeated (not simulated). */
+const BOSSES = new Set(['yeti', 'ghosttree', 'willowisp_boss']);
+/** Enemies that bounce in place: they fall, and jump again (JUMPY_V) each time they land. */
+const BOUNCERS = new Set(['jumpy']);
+const JUMPY_V = 600;
+/** Safety margin around enemies (px). */
+const ENEMY_MARGIN = 4;
 /** Walkers that turn around at ledges instead of walking off. */
 const LEDGE_TURNERS = new Set(['smartball', 'mriceblock', 'captainsnowball', 'crystallo']);
 
@@ -85,15 +111,23 @@ export class SuperTuxLevelSim {
   private collected = new Set<string>();
   private passedCheckpoints = new Set<string>();
   private tick = 0;
+  private skidTimer = 0;
+  private readonly noEnemies: boolean;
   private finished: 'success' | 'failure' | undefined;
   private readonly goalX: number;
+  /** Where progress is measured to: the goal, or the arena's right side in boss levels. */
+  private readonly endX: number;
   private readonly bottom: number;
   private readonly trampolines: Array<{ x: number; y: number }>;
 
   constructor(readonly levelId: string, readonly model: LevelModel, o: LevelSimOptions = {}) {
-    this.stepMs = o.stepMs ?? 250;
+    this.stepMs = o.stepMs ?? 240; // 16 logic frames
+    this.noEnemies = !!o.noEnemies;
     this.randomStartProb = o.randomStartProb ?? 0;
-    this.goalX = model.goalX ?? (model.widthTiles - 3) * TILE;
+    // Boss levels end when the boss is defeated, which is not simulated: they can never be "completed" here.
+    const boss = !model.goalX && model.entities.some((e) => BOSSES.has(e.type));
+    this.goalX = model.goalX ?? (boss ? Number.POSITIVE_INFINITY : (model.widthTiles - 3) * TILE);
+    this.endX = Number.isFinite(this.goalX) ? this.goalX : (model.widthTiles - 3) * TILE;
     this.bottom = model.heightTiles * TILE;
     this.trampolines = model.entities.filter((e) => e.type === 'trampoline').map((e) => ({ x: e.px.x, y: e.px.y }));
   }
@@ -127,19 +161,19 @@ export class SuperTuxLevelSim {
 
   /** Suggested episode length: enough steps to walk the whole level about 1.6 times. */
   get maxSteps(): number {
-    return Math.ceil(((this.goalX - this.model.spawn.x) / WALK_MAX / (this.stepMs / 1000)) * 1.6) + 40;
+    return Math.ceil(((this.endX - this.model.spawn.x) / WALK_MAX / (this.stepMs / 1000)) * 1.6) + 40;
   }
 
   /** Progress through the level in [0,1] (spawn → goal). */
   progress(obs: GameObservation): number {
     if (!obs.player) return 0;
-    const span = Math.max(1, this.goalX - this.model.spawn.x);
+    const span = Math.max(1, this.endX - this.model.spawn.x);
     return Math.max(0, Math.min(1, (obs.player.position.x * TILE - this.model.spawn.x) / span));
   }
 
   async reset(options?: { seed?: number; levelId?: string }): Promise<GameObservation> {
     this.rng = mulberry32(options?.seed ?? 1);
-    this.vx = 0; this.vy = 0; this.jumpHeld = false; this.jumping = false; this.facing = 'right';
+    this.vx = 0; this.vy = 0; this.jumpHeld = false; this.jumping = false; this.facing = 'right'; this.skidTimer = 0;
     this.collected = new Set(); this.passedCheckpoints = new Set(); this.tick = 0; this.finished = undefined;
     const start = this.randomStartProb > 0 && this.rng() < this.randomStartProb ? this.randomStart() : undefined;
     if (start) { this.x = start.x; this.y = start.y; } else {
@@ -148,9 +182,9 @@ export class SuperTuxLevelSim {
       this.y = this.model.spawn.y - H; this.dropToGround();
     }
     this.enemies = this.model.entities
-      .filter((e) => BADGUYS[e.type])
+      .filter((e) => BADGUYS[e.type] && !this.noEnemies)
       .map((e) => ({
-        id: e.id, type: e.type, kind: e.kind, x: e.px.x, y: e.px.y - (e.kind === 'hazard' ? 0 : 1), vx: -ENEMY_SPEED, vy: 0, alive: true, awake: false,
+        id: e.id, type: e.type, kind: e.kind, x: e.px.x, y: e.px.y - (e.kind === 'hazard' ? 0 : 1), vx: BOUNCERS.has(e.type) ? 0 : -ENEMY_SPEED, vy: 0, alive: true, awake: false,
         static: STATIC_ENEMIES.has(e.type) || e.kind === 'hazard', behaviour: e.behaviour,
       }));
     // Enemies far behind a random start are irrelevant; enemies the start overlaps are removed (unfair spawn deaths).
@@ -200,7 +234,7 @@ export class SuperTuxLevelSim {
   async planRoute(actions: string[], o: { beamWidth?: number; maxSteps?: number; seed?: number } = {}): Promise<{ actions: string[]; success: boolean; progress: number }> {
     const beam = o.beamWidth ?? 300;
     const maxSteps = o.maxSteps ?? this.maxSteps;
-    await this.reset({ seed: 1 });
+    await this.reset({ seed: 5 }); // the exact spawn pixel (no evaluation offset)
     type Node = { snap: SimSnapshot; path: string[]; score: number };
     let frontier: Node[] = [{ snap: this.snapshot(), path: [], score: this.x }];
     let best: Node = frontier[0];
@@ -235,25 +269,35 @@ export class SuperTuxLevelSim {
       frontier = keep;
       if (frontier[0] && frontier[0].snap.x > best.snap.x) best = frontier[0];
     }
-    const span = Math.max(1, this.goalX - this.model.spawn.x);
+    const span = Math.max(1, this.endX - this.model.spawn.x);
     return { actions: best.path, success: false, progress: Math.max(0, Math.min(1, (best.snap.x - this.model.spawn.x) / span)) };
   }
 
   // ── Tux ─────────────────────────────────────────────────────────────────
   private updateTux(c: { dir: -1 | 0 | 1; jump: boolean; run: boolean }, pressJump: boolean, events: GameEvent[]): void {
-    const max = c.run ? RUN_MAX : WALK_MAX;
     const t = this.tick * DT;
     // Ride a moving platform: move with it.
     const riding = this.onGround ? this.platformUnder(t - DT) : undefined;
     if (riding) { const now = this.platformAt(riding.p, t); this.x += now.x - riding.at.x; this.y += now.y - riding.at.y; }
     const inWater = (this.attr(Math.floor((this.x + W / 2) / TILE), Math.floor((this.y + H / 2) / TILE)) & TileFlag.WATER) !== 0;
     const onIce = this.onGround && this.rowHits(this.x, Math.floor((this.y + H + 1) / TILE), TileFlag.ICE);
+    if (this.skidTimer > 0) this.skidTimer -= DT;
     if (c.dir) {
       this.facing = c.dir > 0 ? 'right' : 'left';
-      if (Math.sign(this.vx) === -c.dir) this.vx += c.dir * TURN_ACCEL * DT;
-      else if (Math.abs(this.vx) < WALK_KICK) this.vx = c.dir * WALK_KICK;
-      else this.vx += c.dir * (c.run ? ACCEL_RUN : ACCEL_WALK) * (onIce ? 0.5 : 1) * DT;
-      if (Math.abs(this.vx) > max) this.vx = Math.sign(this.vx) * Math.max(max, Math.abs(this.vx) - FRICTION * DT);
+      let ax: number;
+      // At top speed the real game cycles 325 → 319 (slows by OVERSPEED_DECEL above RUN_MAX, then accelerates again):
+      // about 322 px/s on average.
+      if (this.vx * c.dir >= RUN_MAX) ax = -c.dir * OVERSPEED_DECEL;
+      else ax = c.dir * (this.vx * c.dir < WALK_MAX ? ACCEL_WALK : ACCEL_RUN);
+      if (Math.abs(this.vx) < WALK_KICK) this.vx = c.dir * WALK_KICK;
+      // Turning around: x2 (measured on the ground and in the air); a ground skid starts with one x2.5 frame.
+      if (this.vx * c.dir < 0) {
+        if (this.onGround && Math.abs(this.vx) > SKID_SPEED && this.skidTimer <= 0) { this.skidTimer = SKID_TIME; ax *= 2.5; } else ax *= 2;
+      }
+      if (onIce) ax *= 0.5;
+      this.vx += ax * DT;
+    } else if (this.onGround && Math.abs(this.vx) < WALK_KICK) {
+      this.vx = 0;
     } else {
       const f = Math.min(Math.abs(this.vx), FRICTION * (onIce ? ICE_FRICTION : 1) * DT);
       this.vx -= Math.sign(this.vx) * f;
@@ -264,13 +308,12 @@ export class SuperTuxLevelSim {
       this.vy = Math.min(WATER_MAX_FALL, this.vy + WATER_GRAVITY * DT);
       this.jumping = false;
     } else if (pressJump && this.onGround) {
-      this.vy = -(Math.abs(this.vx) >= RUN_MAX - 20 ? RUN_JUMP_V : JUMP_V);
+      this.vy = -(Math.abs(this.vx) > WALK_MAX ? RUN_JUMP_V : JUMP_V);
       this.onGround = false;
       this.jumping = true;
-    } else if (!c.jump && this.jumping && this.vy < 0) {
-      this.vy = 0; // releasing jump early cuts the jump, as in SuperTux
-      this.jumping = false;
     }
+    if (!c.jump && this.jumping && this.vy < 0) this.vy += (JUMP_CUT_GRAVITY - GRAVITY) * DT; // short hop when released early
+    if (this.vy >= 0) this.jumping = false;
     if (!inWater) this.vy = Math.min(MAX_FALL, this.vy + GRAVITY * DT);
 
     // Horizontal move with wall collision (slopes are walked up instead of blocking).
@@ -321,15 +364,24 @@ export class SuperTuxLevelSim {
 
   // ── Enemies, coins, checkpoints ─────────────────────────────────────────
   private updateEnemies(): void {
+    // Camera centre (the view follows Tux, clamped to the level): enemies near it or near Tux are active.
+    const cam = {
+      x: Math.max(VIEW_W / 2, Math.min(this.model.widthTiles * TILE - VIEW_W / 2, this.x + W / 2)),
+      y: Math.max(VIEW_H / 2, Math.min(this.model.heightTiles * TILE - VIEW_H / 2, this.y + H / 2)),
+    };
     for (const en of this.enemies) {
       if (!en.alive) continue;
-      if (!en.awake) { if (Math.abs(en.x - this.x) < 700) en.awake = true; else continue; }
+      if (!en.awake) {
+        const near = (cx: number, cy: number) => Math.abs(en.x - cx) <= ACTIVATE_X && Math.abs(en.y - cy) <= ACTIVATE_Y;
+        if (near(this.x + W / 2, this.y + H / 2) || near(cam.x, cam.y)) en.awake = true; else continue;
+      }
       if (en.static) continue;
       en.vy = Math.min(MAX_FALL, en.vy + GRAVITY * DT);
       const ny = en.y + en.vy * DT;
       const row = Math.floor((ny + 31) / TILE);
-      if (en.vy > 0 && (this.rowHits(en.x, row, TileFlag.SOLID) || this.rowHits(en.x, row, TileFlag.UNISOLID))) { en.y = row * TILE - 31.01; en.vy = 0; } else en.y = ny;
+      if (en.vy > 0 && (this.rowHits(en.x, row, TileFlag.SOLID) || this.rowHits(en.x, row, TileFlag.UNISOLID))) { en.y = row * TILE - 31.01; en.vy = BOUNCERS.has(en.type) ? -JUMPY_V : 0; } else en.y = ny;
       if (en.y > this.bottom) { en.alive = false; continue; }
+      if (en.vx === 0) continue;
       const nx = en.x + en.vx * DT;
       const ahead = en.vx > 0 ? nx + 31 : nx;
       const wall = this.solidAt(ahead, en.y + 16);
@@ -340,7 +392,9 @@ export class SuperTuxLevelSim {
 
   private interact(events: GameEvent[]): void {
     for (const en of this.enemies) {
-      if (!en.alive || !overlap(this.x, this.y, W, H, en.x + 2, en.y + 2, 28, 29)) continue;
+      // Enemy boxes are ENEMY_MARGIN px LARGER than the 32x32 sprite on every side: a route that only just misses an enemy
+      // here is a hit in the real game (measured in the isolated test: a 3 px gap there killed Tux).
+      if (!en.alive || !overlap(this.x, this.y, W, H, en.x - ENEMY_MARGIN, en.y - ENEMY_MARGIN, 32 + 2 * ENEMY_MARGIN, 32 + 2 * ENEMY_MARGIN)) continue;
       const fromAbove = this.vy > 0 && this.y + H - en.y < 14;
       if (fromAbove && !NO_STOMP.has(en.type) && en.kind !== 'hazard') {
         en.alive = false;
@@ -414,7 +468,7 @@ export class SuperTuxLevelSim {
 
   /** A random spot Tux can stand on between the spawn and the goal (top of a solid column, two free tiles above). */
   private randomStart(): { x: number; y: number } | undefined {
-    const from = Math.floor(this.model.spawn.x / TILE), to = Math.floor(this.goalX / TILE) - 2;
+    const from = Math.floor(this.model.spawn.x / TILE), to = Math.floor(this.endX / TILE) - 2;
     for (let attempt = 0; attempt < 40; attempt++) {
       const tx = from + Math.floor(this.rng() * Math.max(1, to - from));
       for (let ty = 2; ty < this.model.heightTiles; ty++) {
