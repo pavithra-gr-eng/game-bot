@@ -1,41 +1,40 @@
-import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { conflict, createLogger, newId, type ActionSource, type FrameCapture, type GameEntity, type GameEvent, type GameManifest, type GameObservation, type InputBinding, type WindowInfo } from '@gaa/shared';
+import { conflict, createLogger, type ActionSource, type FrameCapture, type GameEntity, type GameEvent, type GameManifest, type GameObservation, type InputBinding, type WindowInfo } from '@gaa/shared';
 import { BaseAdapterSupport } from '../base-adapter';
-import type { AdapterCapabilities, GameAdapter, GameAdapterFactory, HumanInputSample, LaunchOptions, LearningHints, MenuCommand, TrainingInstanceOptions } from '../../interfaces/game-adapter';
+import type { AdapterCapabilities, GameAdapter, GameAdapterFactory, HumanInputSample, LaunchOptions, LearningHints, MenuCommand } from '../../interfaces/game-adapter';
 import { keyToVk } from '../../native/keys';
-import { windowsBridge, WindowsBridge, type NativeWindow } from '../../native/windows-bridge';
+import { windowsBridge, WindowsBridge, type NativeWindow, type RgbImage } from '../../native/windows-bridge';
 import { downscaleRgb, encodePngRgb } from '../../perception/png';
 import { actionForControls, controlDefinitions, readKeymap, type SuperTuxControl } from './controls';
-import { SuperTuxTrainingInstance } from './instance';
 import type { SuperTuxInstall } from './install';
 import { BADGUYS, terrainObstacles, TILE } from './level';
 import { buildManifest, SUPERTUX_GAME_ID, SuperTuxData } from './manifest';
-import { SuperTuxPerception, type PerceivedScene } from './perception';
+import type { PerceivedScene } from './perception';
+import { PerceptionHost } from './perception-host';
+import { readSavegame, savegameUserDirs } from './savegame';
 
 const log = createLogger('supertux.adapter');
-/** Game seconds per decision (training instances and live AI control use the same interval). */
-export const SUPERTUX_DECISION_SECONDS = 0.1;
-/** Process ids of isolated training instances: never mistaken for the player's game window. */
-const trainingInstances = new Set<SuperTuxTrainingInstance>();
-const trainingPids = () => new Set([...trainingInstances].map((i) => i.processId).filter((p): p is number => p !== undefined));
+/** Observation interval while the player plays (one screenshot + perception per tick; slower ticks are skipped). */
+export const SUPERTUX_OBSERVE_MS = 150;
+/** A captured screenshot is reused for this long (the game view and perception share one capture). */
+const CAPTURE_REUSE_MS = 100;
+/** While no level is recognised, look for which level is on screen at most this often. */
+const IDENTIFY_EVERY_MS = 2500;
 
 export interface SuperTuxAdapterOptions {
   install: SuperTuxInstall;
   bridge?: WindowsBridge;
-  /** Fallback directory for training instances when the Harness does not provide one. */
-  workDir?: string;
   /** Only attach to the SuperTux window of this process (diagnostics / tests). */
   attachPid?: number;
 }
 
 /**
- * SuperTux adapter for the player's LIVE game.
- * - Observation only by default: window detection, background screenshots, screenshot perception, and
- *   polling of the human's keys while the SuperTux window has focus (readHumanInput).
- * - It never sends input to the live game unless the Harness granted control permission.
- * - AI training/evaluation run in separate, isolated SuperTux processes (createTrainingInstance).
+ * SuperTux adapter for the player's own game. OBSERVATION ONLY:
+ * - finds the player's SuperTux window (it never starts, closes, focuses or reconfigures the game);
+ * - captures it in the background (PrintWindow) and perceives Tux, enemies, hazards, coins and progress;
+ * - recognises which level is on screen by itself (the player can still name it);
+ * - reads which game keys the player holds, only while the SuperTux window has focus;
+ * - shows hint messages in a click-through overlay on top of the window, which never takes focus.
+ * It has no way to send keys or clicks to the game: AI agents cannot play.
  */
 export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
   readonly adapterId = 'supertux';
@@ -44,15 +43,30 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
   private data?: SuperTuxData;
   private manifest?: GameManifest;
   private keymap?: Record<SuperTuxControl, string[]>;
-  private perception?: SuperTuxPerception;
+  private perception?: PerceptionHost;
   private window?: NativeWindow;
-  private controlGranted = false;
   private levelContext?: string;
+  /** True when the level context came from on-screen recognition (not the player's choice). */
+  private levelDetected = false;
+  /** Earliest time of the next search for the level on screen (backs off by the last search's duration). */
+  private nextIdentifyAt = 0;
+  private identifyInflight?: Promise<void>;
+  /** Savegame-based level detection (read only): when it was last checked, and the save time last applied. */
+  private savegameCheckedAt = 0;
+  private savegameAppliedAt = 0;
+  private savegameLevel?: string;
+  /** Levels SuperTux marked solved at the last read, and completion evidence not yet collected by the observer. */
+  private savegameSolved?: Set<string>;
+  private completionQueue: GameEvent[] = [];
   private tick = 0;
   private lastScene?: PerceivedScene;
   private live = new LiveEventTracker();
   private lastObservation?: GameObservation;
   private keysSinceRead?: Map<string, SuperTuxControl>;
+  private lastCapture?: { at: number; hwnd: number; img: RgbImage };
+  private captureInflight?: Promise<RgbImage>;
+  /** Screenshots taken (for the observed frame rate). */
+  frames = 0;
 
   constructor(private readonly o: SuperTuxAdapterOptions) {
     super();
@@ -76,47 +90,34 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
 
   getCapabilities(): AdapterCapabilities {
     return {
-      headlessSimulation: false, screenshot: true, windowDetection: true, keyboard: true, mouse: true, menuNavigation: true, levelSelection: true,
-      structuredState: true, mock: false, isolation: 'separate-process', trainingExecution: ['frame-step', 'accelerated', 'realtime'],
-      liveControl: true, humanInput: 'os-polling',
+      headlessSimulation: false, screenshot: true, windowDetection: true, keyboard: false, mouse: false, menuNavigation: false, levelSelection: false,
+      structuredState: true, mock: false, isolation: 'none', trainingExecution: [], liveControl: false, humanInput: 'os-polling', overlay: WindowsBridge.isSupported(),
     };
   }
 
   getLearningHints(): LearningHints {
-    return {
-      unit: 1, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_DECISION_SECONDS * 1000,
-      // Evaluating human learning needs real SuperTux episodes in an isolated process: keep it occasional.
-      humanEvaluationInterval: 5, humanEvaluationEpisodes: 3,
-    };
+    return { unit: 1, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_OBSERVE_MS };
   }
 
-  // ── Lifecycle ────────────────────────────────────────────────────────────
+  // ── Lifecycle (attach only) ─────────────────────────────────────────────
   private async findWindow(): Promise<NativeWindow | undefined> {
     const wins = await this.bridge.listWindows({ title: 'SuperTux' });
-    const exclude = trainingPids();
-    return wins.find((w) => w.className === 'SDL_app' && !exclude.has(w.pid) && w.width > 0 && (this.o.attachPid === undefined || w.pid === this.o.attachPid));
+    return wins.find((w) => w.className === 'SDL_app' && w.width > 0 && (this.o.attachPid === undefined || w.pid === this.o.attachPid));
   }
 
-  /** Attach to the player's running SuperTux, or start it normally (their own profile) if it is not running. */
-  async launch(options?: LaunchOptions): Promise<void> {
+  /** Attach to the player's running SuperTux. The game is never started from here: the player starts it. */
+  async launch(_options?: LaunchOptions): Promise<void> {
     this.ensureData();
     this.window = await this.findWindow();
-    if (this.window) return;
-    // Background learning only ever attaches to the player's own game; it never starts SuperTux.
-    if (options?.attachOnly) throw conflict('SuperTux is not running (attach-only: the game is never started from here)');
-    log.info("Starting the player's SuperTux", { exe: this.o.install.exe });
-    const child = spawn(this.o.install.exe, [], { cwd: dirname(this.o.install.exe), detached: true, stdio: 'ignore', windowsHide: false });
-    child.unref();
-    for (let i = 0; i < 60 && !this.window; i++) {
-      await new Promise((r) => setTimeout(r, 250));
-      this.window = await this.findWindow();
-    }
-    if (!this.window) throw conflict('SuperTux was started but its window did not appear');
+    if (!this.window) throw conflict('SuperTux is not running. Start SuperTux yourself; the assistant attaches to it automatically.');
   }
 
   async shutdown(): Promise<void> {
     // The player's game is theirs: it is never closed by the platform.
     this.window = undefined;
+    this.perception?.close();
+    this.perception = undefined;
+    await this.bridge.hideOverlay().catch(() => undefined);
   }
 
   isRunning(): boolean {
@@ -126,14 +127,25 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
   async detectWindow(): Promise<WindowInfo> {
     this.window = await this.findWindow();
     const w = this.window;
-    return w ? { found: true, title: w.title, bounds: { x: w.x, y: w.y, width: w.width, height: w.height } } : { found: false };
+    return w ? { found: true, title: w.title, bounds: { x: w.x, y: w.y, width: w.width, height: w.height }, minimized: w.minimized, focused: w.foreground } : { found: false };
   }
 
   // ── Perception ───────────────────────────────────────────────────────────
-  async captureFrame(): Promise<FrameCapture> {
+  /** One background capture of the game window, shared by perception and the game view. */
+  private async capture(): Promise<RgbImage> {
     const w = this.window ?? (await this.findWindow());
     if (!w) throw conflict('SuperTux is not running');
-    const img = await this.bridge.capture(w.hwnd);
+    const c = this.lastCapture;
+    if (c && c.hwnd === w.hwnd && Date.now() - c.at < CAPTURE_REUSE_MS) return c.img;
+    if (this.captureInflight) return this.captureInflight;
+    this.captureInflight = this.bridge.capture(w.hwnd)
+      .then((img) => { this.lastCapture = { at: Date.now(), hwnd: w.hwnd, img }; this.frames++; return img; })
+      .finally(() => { this.captureInflight = undefined; });
+    return this.captureInflight;
+  }
+
+  async captureFrame(): Promise<FrameCapture> {
+    const img = await this.capture();
     const small = downscaleRgb(img.width, img.height, img.rgb, img.width > 960 ? 2 : 1);
     return { format: 'png', width: small.width, height: small.height, data: encodePngRgb(small.width, small.height, small.rgb).toString('base64'), tick: this.tick };
   }
@@ -144,17 +156,35 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
     const base = { gameId: this.gameId, tick: this.tick, entities: [] as GameEntity[], events: [] as GameEvent[], done: false };
     if (!this.window || !(await this.bridge.isAlive(this.window.hwnd))) {
       this.window = await this.findWindow();
-      if (!this.window) return (this.lastObservation = { ...base, screen: 'unknown' });
+      if (!this.window) return (this.lastObservation = { ...base, screen: 'unknown', note: 'SuperTux is not running' });
     }
-    if (this.window.minimized) return (this.lastObservation = { ...base, screen: 'unknown' });
-    if (!this.levelContext) return (this.lastObservation = { ...base, screen: 'unknown' });
-    const img = await this.bridge.capture(this.window.hwnd);
-    const scene = this.ensurePerception().perceive(img, this.levelContext);
+    if (this.window.minimized) return (this.lastObservation = { ...base, screen: 'unknown', note: 'SuperTux is minimized' });
+    const img = await this.capture();
+    this.checkSavegame();
+    const perception = this.ensurePerception();
+    let scene = this.levelContext ? await perception.perceive(img, this.levelContext) : undefined;
+    if (!scene?.recognised && !this.savegameLevel && !this.identifyInflight && Date.now() >= this.nextIdentifyAt) {
+      // Not the level we expected (or none yet): find out which level is on screen. This search is slow (seconds),
+      // so it runs in the background on the perception thread; observations continue meanwhile and pick up the
+      // level once it is found. It backs off so menus and the world map do not keep a CPU core busy.
+      const t0 = Date.now();
+      const playable = this.getManifest().levels.map((l) => l.id);
+      const expected = this.levelContext;
+      this.identifyInflight = perception.identifyLevel(img, playable, expected)
+        .then((found) => {
+          if (found && found.levelId !== this.levelContext && this.levelContext === expected) {
+            log.info('Recognised the level on screen', { levelId: found.levelId, inliers: Number(found.camera.inliers.toFixed(2)), ms: Date.now() - t0 });
+            this.applyLevel(found.levelId, true);
+          }
+        })
+        .catch((e) => log.warn('Level identification failed', { error: String(e) }))
+        .finally(() => { this.identifyInflight = undefined; this.nextIdentifyAt = Date.now() + Math.max(IDENTIFY_EVERY_MS, Date.now() - t0); });
+    }
+    if (!scene || !this.levelContext) return (this.lastObservation = { ...base, screen: 'unknown', note: 'No SuperTux level on screen (menu, world map or cutscene)' });
     this.lastScene = scene;
     const model = data.model(this.levelContext);
     if (!scene.recognised) {
-      // Not the level we expect on screen: menu, world map, pause menu or another level.
-      return (this.lastObservation = { ...base, screen: 'unknown', levelId: this.levelContext });
+      return (this.lastObservation = { ...base, screen: 'unknown', levelId: this.levelContext, note: 'The level is not recognised on screen (menu, world map, pause menu or another level)' });
     }
     const entities: GameEntity[] = [];
     const cam = scene.camera!;
@@ -180,67 +210,76 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
     return obs;
   }
 
-  private ensurePerception(): SuperTuxPerception {
-    this.perception ??= new SuperTuxPerception(this.ensureData());
+  /**
+   * SuperTux saves Tux's world-map position when the player enters a level: a newer save names the level being
+   * played. Checked about once a second; only reads the player's savegame.
+   */
+  private checkSavegame(): void {
+    if (Date.now() - this.savegameCheckedAt < 1000) return;
+    this.savegameCheckedAt = Date.now();
+    const known = new Set(this.getManifest().levels.map((l) => l.id));
+    const save = readSavegame(this.ensureData().dataDir, savegameUserDirs(this.o.install.userDataDir), known);
+    if (!save) return;
+    // Completion evidence: a level SuperTux newly marks as solved. Levels already solved at the first read are
+    // reported as backfill (the observer records them only if no completion was recorded for that level yet).
+    const solved = new Set(save.solved);
+    const backfill = !this.savegameSolved;
+    for (const id of solved) {
+      if (this.savegameSolved?.has(id)) continue;
+      this.completionQueue.push({ type: 'level_complete', tick: this.tick, cause: 'savegame', data: { source: 'savegame', levelId: id, savedAt: new Date(save.savedAt).toISOString(), backfill } });
+      if (!backfill) log.info('Level solved (from the SuperTux savegame)', { levelId: id });
+    }
+    this.savegameSolved = solved;
+    if (!save.levelId) return;
+    this.savegameLevel = save.levelId;
+    if (save.savedAt <= this.savegameAppliedAt) return;
+    this.savegameAppliedAt = save.savedAt;
+    if (save.levelId !== this.levelContext) {
+      log.info('Level entered (from the SuperTux savegame)', { levelId: save.levelId });
+      this.applyLevel(save.levelId, true);
+    }
+  }
+
+  /** Completion evidence from the savegame since the last call (evidence only: never an RL reward). */
+  completionEvidence(): GameEvent[] {
+    const q = this.completionQueue;
+    this.completionQueue = [];
+    return q;
+  }
+
+  private ensurePerception(): PerceptionHost {
+    this.perception ??= new PerceptionHost(this.ensureData());
     return this.perception;
   }
 
-  /** Last raw perception result (for diagnostics / UI overlays). */
+  /** Last raw perception result (for diagnostics). */
   get scene(): PerceivedScene | undefined { return this.lastScene; }
 
-  // ── Control (permission-gated) ──────────────────────────────────────────
-  private requireControl(what: string): NativeWindow {
-    if (!this.controlGranted) throw conflict(`Refusing to ${what}: you have not granted permission to control your SuperTux game.`);
-    if (!this.window) throw conflict('SuperTux is not running');
-    return this.window;
-  }
-
-  private keysForControls(ids: string[]): number[] {
-    const km = this.keymap ?? readKeymap(this.o.install.userDataDir).keymap;
-    return ids.flatMap((id) => (km[id as SuperTuxControl] ?? []).slice(0, 1)).map((k) => keyToVk(k)).filter((v): v is number => v !== undefined);
-  }
-
-  async performAction(actionId: string, source: ActionSource): Promise<GameObservation> {
+  // ── No control: the player plays ────────────────────────────────────────
+  async performAction(_actionId: string, source: ActionSource): Promise<GameObservation> {
     this.assertSource(source);
-    if (source === 'human') throw conflict('You play SuperTux in its own window; your inputs there are observed automatically.');
-    const w = this.requireControl('send AI input');
-    const action = this.getManifest().actions.find((a) => a.id === actionId);
-    if (!action) throw conflict(`Unknown action ${actionId}`);
-    const vks = this.keysForControls(action.controlIds);
-    for (const vk of vks) await this.bridge.postKey(w.hwnd, vk, true);
-    await new Promise((r) => setTimeout(r, SUPERTUX_DECISION_SECONDS * 1000));
-    for (const vk of vks) await this.bridge.postKey(w.hwnd, vk, false);
-    this.emit({ kind: 'action', actionId, source, tick: this.tick });
-    return this.observe();
+    throw conflict('The assistant never plays SuperTux: you play it in its own window and your play is observed.');
   }
 
-  async sendInput(inputs: InputBinding[], source: ActionSource): Promise<void> {
+  async sendInput(_inputs: InputBinding[], source: ActionSource): Promise<void> {
     this.assertSource(source);
-    const w = this.requireControl('send input');
-    for (const i of inputs) {
-      if (i.device === 'keyboard' && i.key) {
-        const vk = keyToVk(i.key);
-        if (vk === undefined) continue;
-        if (i.kind !== 'release') await this.bridge.postKey(w.hwnd, vk, true);
-        if (i.kind !== 'press' && i.kind !== 'hold') { await new Promise((r) => setTimeout(r, 60)); await this.bridge.postKey(w.hwnd, vk, false); }
-      } else if (i.device === 'mouse' && i.position) {
-        await this.bridge.postClick(w.hwnd, i.position.x, i.position.y, i.button === 'right');
-      }
-    }
-    this.emitInput(inputs, source, this.tick);
+    throw conflict('The assistant never sends input to SuperTux.');
   }
 
   async navigateMenu(command: MenuCommand, source: ActionSource): Promise<GameObservation> {
     this.assertSource(source);
-    if (command.type === 'select_level') {
-      // Choosing the level tells perception what to look for; the player enters it in the game window.
-      this.setLevelContext(command.levelId);
-      return this.observe();
-    }
-    if (!this.controlGranted) return this.observe(); // never press keys in the player's game without permission
-    const key = command.type === 'pause' || command.type === 'resume' || command.type === 'main_menu' ? 'Escape' : 'Enter';
-    await this.sendInput([{ device: 'keyboard', key, kind: 'click' }], source);
-    return this.observe();
+    if (command.type === 'select_level') { this.setLevelContext(command.levelId); return this.observe(); }
+    throw conflict('The assistant never presses keys in SuperTux.');
+  }
+
+  // ── Hints on top of the game window ──────────────────────────────────────
+  /** Show a message at the top of the game window in a click-through overlay that never takes focus. */
+  async showMessage(text: string, durationMs = 4500): Promise<boolean> {
+    const w = this.window ?? (await this.findWindow());
+    if (!w || w.minimized) return false;
+    // Position from the live window rectangle (the window may have moved since it was found).
+    const fresh = (await this.bridge.listWindows({ pid: w.pid })).find((x) => x.hwnd === w.hwnd) ?? w;
+    return this.bridge.showOverlay({ text, x: fresh.x, y: fresh.y, width: fresh.width, durationMs });
   }
 
   // ── Human input observation ──────────────────────────────────────────────
@@ -270,35 +309,22 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
     return { actionId: actionForControls(new Set(held.values())), keys: [...held.keys()], focused: true, at: Date.now() };
   }
 
-  setControlPermission(granted: boolean): void {
-    this.controlGranted = granted;
-    log.info(granted ? 'Live control permission granted' : 'Live control permission revoked');
+  /** The player names the level they are playing (overrides on-screen recognition until another level is seen). */
+  setLevelContext(levelId: string | undefined): void {
+    this.applyLevel(levelId, false);
   }
 
-  setLevelContext(levelId: string | undefined): void {
+  private applyLevel(levelId: string | undefined, detected: boolean): void {
     if (levelId && !this.ensureData().level(levelId)) throw conflict(`Unknown SuperTux level ${levelId}`);
+    if (levelId === this.levelContext) { this.levelDetected = detected; return; }
     this.levelContext = levelId;
+    this.levelDetected = detected;
     this.live = new LiveEventTracker();
     this.perception?.resetTracking();
   }
 
   get currentLevel(): string | undefined { return this.levelContext; }
-
-  // ── Isolated training ────────────────────────────────────────────────────
-  createTrainingInstance(options: TrainingInstanceOptions = {}): GameAdapter {
-    const data = this.ensureData();
-    const inst = new SuperTuxTrainingInstance({
-      install: this.o.install, data, manifest: this.getManifest(), capabilities: this.getCapabilities(),
-      workDir: options.workDir ?? this.o.workDir ?? join(tmpdir(), 'gaa-supertux-instances'),
-      instanceId: options.instanceId ?? newId('stx'), execution: options.execution ?? { mode: 'frame-step' },
-      decisionSeconds: SUPERTUX_DECISION_SECONDS,
-    });
-    // Keep the instance's window out of live-game detection.
-    trainingInstances.add(inst);
-    const origShutdown = inst.shutdown.bind(inst);
-    inst.shutdown = async () => { try { await origShutdown(); } finally { trainingInstances.delete(inst); } };
-    return inst;
-  }
+  get currentLevelDetected(): boolean { return this.levelDetected; }
 }
 
 /** Derives live-game events from successive perceived scenes (no game internals are available). */
@@ -352,11 +378,12 @@ class LiveEventTracker {
   }
 }
 
+
 /** Factory for the registry. */
-export function supertuxFactory(install: SuperTuxInstall, opts: { workDir?: string } = {}): GameAdapterFactory {
+export function supertuxFactory(install: SuperTuxInstall): GameAdapterFactory {
   return {
     gameId: SUPERTUX_GAME_ID, adapterId: 'supertux', displayName: `SuperTux${install.version ? ` ${install.version}` : ''}`, isMock: false,
-    create: () => new SuperTuxAdapter({ install, workDir: opts.workDir }),
+    create: () => new SuperTuxAdapter({ install }),
   };
 }
 

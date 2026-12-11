@@ -65,14 +65,16 @@ export interface GameAdapter {
    */
   readHumanInput?(): Promise<HumanInputSample | null>;
 
-  /**
-   * Optional (real games): the Harness grants or revokes permission to send inputs to the user's LIVE game.
-   * Adapters must refuse every live input (AI actions, menu commands) unless permission is granted.
-   */
-  setControlPermission?(granted: boolean): void;
-
   /** Optional (real games): tell the adapter which level the player says they are on (perception context). */
   setLevelContext?(levelId: string | undefined): void;
+
+  /**
+   * Optional (real games): show a short message on top of the game window (hints). Must never take focus from
+   * the game and never send it input. Returns false when the window is not available.
+   */
+  /** Completion evidence read from the game's own records (e.g. a savegame), collected once; never an RL reward. */
+  completionEvidence?(): GameEvent[];
+  showMessage?(text: string, durationMs?: number): Promise<boolean>;
 }
 
 export type { ExecutionMode, IsolationKind };
@@ -104,6 +106,8 @@ export interface AdapterCapabilities {
   liveControl: boolean;
   /** Where human input comes from: our UI (mock), OS input polling of the game window, or not observable. */
   humanInput: 'ui' | 'os-polling' | 'none';
+  /** Whether messages can be shown on top of the game window (showMessage). */
+  overlay?: boolean;
 }
 
 export interface LaunchOptions {

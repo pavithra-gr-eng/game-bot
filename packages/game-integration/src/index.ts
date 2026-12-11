@@ -14,4 +14,3 @@ export * from './adapters/supertux/install';
 export * from './adapters/supertux/controls';
 export * from './adapters/supertux/manifest';
 export * from './adapters/supertux/perception';
-export * from './adapters/supertux/instance';

@@ -143,6 +143,8 @@ export interface GameObservation {
   events: GameEvent[];
   done: boolean;
   outcome?: 'success' | 'failure';
+  /** Why nothing could be perceived (game not running, menu on screen...), for the player. */
+  note?: string;
 }
 
 /** Catalogue entry describing what a game object means (provided by adapter). */
@@ -182,6 +184,9 @@ export interface WindowInfo {
   title?: string;
   bounds?: { x: number; y: number; width: number; height: number };
   virtual?: boolean;
+  minimized?: boolean;
+  /** Whether the game window has keyboard focus. */
+  focused?: boolean;
 }
 
 /** How AI training/evaluation instances are kept away from the user's game. */

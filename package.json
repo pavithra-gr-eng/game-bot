@@ -12,8 +12,6 @@
     "dev:server": "npm run dev -w @gaa/server",
     "dev:web": "npm run dev -w @gaa/web",
     "studio": "npm run dev -w @gaa/studio",
-    "learner": "npm run start -w @gaa/learner",
-    "assistant": "node scripts/assistant-window.mjs",
     "start:server": "npm run start -w @gaa/server",
     "build:web": "npm run build -w @gaa/web",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { makeTemplate, matchScore, type Template, searchTemplate, searchTemplateTopK, type Screen } from '../../perception/template';
+import { makeTemplate, matchScore, type Template, searchTemplate, nccScore, searchTemplateNccTopK, searchTemplateTopK, type Screen } from '../../perception/template';
 import { decodePng, type RgbaImage } from '../../perception/png';
 import { BADGUYS, TILE, type LevelModel } from './level';
 import type { SuperTuxData } from './manifest';
@@ -37,7 +37,11 @@ export interface PerceivedScene {
 
 const SCALES = [1, 1.25, 1.5, 2];
 const MIN_INLIERS = 0.6;
-const TUX_MAX_SCORE = 38;
+/**
+ * Tux is matched by luminance correlation (tint-invariant; SuperTux 0.7 draws Tux tinted). Scores are
+ * (1 - NCC) x 100: on real frames the true Tux scores ~3 (NCC 0.97) and the best non-Tux patch ~32 (NCC 0.68).
+ */
+const TUX_MAX_SCORE = 14;
 /**
  * Coarse camera-search settings. A sample matches if a pixel within ±tol matches; tol must stay below the grid
  * step's half-width plus one or the true (1-2 px wide) peak is lost, and on flat repeating terrain a large tol
@@ -52,7 +56,7 @@ const COIN_MAX_SCORE = 45;
 
 interface TrackState {
   camera?: CameraState;
-  tux?: { x: number; y: number };
+  tux?: { x: number; y: number; action?: string };
   enemies: Map<string, { x: number; y: number }>;
   /** Tux-like matches that stay fixed in the world while the camera moves (pictures of Tux on signs). */
   decoys: Array<{ x: number; y: number }>;
@@ -215,6 +219,35 @@ export class SuperTuxPerception {
     return this.registerIn(scr, levelId, this.knownScale ? [this.knownScale] : SCALES) ?? (this.knownScale ? this.registerIn(scr, levelId, SCALES) : undefined);
   }
 
+  /**
+   * Which level is on screen? Cheap check per level: a camera search around the level's spawn (where play starts
+   * and restarts), plus a full search of `deepLevelId` when given (the level the player was last seen in).
+   * Returns the best-matching level, or undefined (menu, world map, cutscene...).
+   */
+  identifyLevel(scr: Screen, levelIds: string[], deepLevelId?: string): { levelId: string; camera: CameraState } | undefined {
+    let best: { levelId: string; camera: CameraState } | undefined;
+    const consider = (levelId: string, camera: CameraState | undefined) => {
+      if (camera && (!best || camera.inliers > best.camera.inliers)) best = { levelId, camera };
+    };
+    if (deepLevelId) consider(deepLevelId, this.register(scr, deepLevelId));
+    if (best && best.camera.inliers >= 0.85) return best;
+    // Most likely scale first (the one found before, else 1:1), and stop at the first strong match.
+    const scales = this.knownScale ? [this.knownScale] : SCALES;
+    for (const scale of scales) {
+      for (const levelId of levelIds) {
+        if (levelId === deepLevelId) continue;
+        let model: LevelModel;
+        try { model = this.data.model(levelId); } catch { continue; }
+        const spawn = { x: Math.max(0, model.spawn.x - scr.width / scale / 2), y: Math.max(0, model.spawn.y - scr.height / scale / 2), rx: 200, ry: 120 };
+        consider(levelId, this.registerIn(scr, levelId, [scale], spawn, COARSE_LOCAL));
+        if (best && best.camera.inliers >= 0.85) return best;
+      }
+    }
+    // Many levels share tiles: only a strong match names the level.
+    if (best && best.camera.inliers < 0.85) return undefined;
+    return best;
+  }
+
   /** Render scale found by the last successful full registration (window size rarely changes). */
   private knownScale?: number;
 
@@ -272,7 +305,8 @@ export class SuperTuxPerception {
       }
     }
     if (best && best.inliers >= MIN_INLIERS) {
-      this.knownScale = best.scale;
+      // Only a clear match fixes the render scale; weak matches at other scales are often aliasing.
+      if (best.inliers >= 0.8) this.knownScale = best.scale;
       return best;
     }
     return undefined;
@@ -328,25 +362,53 @@ export class SuperTuxPerception {
     const toWorld = (sx: number, sy: number) => ({ x: sx / camera!.scale + camera!.x, y: sy / camera!.scale + camera!.y });
 
     // Tux.
-    const tuxTemplates = this.sprites.templatesFor(TUX_SPRITE, (a) => /^(small|big)-(stand|walk|run|jump|fall|skid|duck)-(left|right)$/.test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 2 });
+    // Two stages: a coarse NCC pass with a few poses finds candidate spots, then every pose is scored precisely
+    // at those spots only. While tracking, only Tux's current form; to (re)acquire him, the common forms.
+    const power = tr.tux?.action?.split('-')[0];
+    const forms = power && power !== 'gameover' ? power : '(?:small|big|fire|ice)';
+    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|walk|jump)-(left|right)$`).test(a.name), camera.scale, { maxFrames: 1 });
+    const fineT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|scratch|walk|run|jump|fall|skid|duck)-(left|right)$`).test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 40 });
     const region = tr.tux
       ? (() => { const p = toScreen(tr.tux!.x, tr.tux!.y); return { x0: p.x - 140, y0: p.y - 140, x1: p.x + 140, y1: p.y + 140 }; })()
       : { x0: 0, y0: 0, x1: scr.width, y1: scr.height };
     type Cand = { sx: number; sy: number; wx: number; wy: number; score: number; action: string; t: Template };
     const collect = (reg: { x0: number; y0: number; x1: number; y1: number }) => {
-      const out: Cand[] = [];
-      for (const t of tuxTemplates) {
-        for (const m of searchTemplateTopK(scr, t, reg, 4, 3)) {
-          if (m.score > TUX_MAX_SCORE) continue;
-          const w = toWorld(m.x, m.y);
-          // Sprite image is drawn at (bbox - hitbox offset): recover the bounding-box position the game uses.
-          out.push({ sx: m.x, sy: m.y, wx: w.x + t.action.hitbox.x, wy: w.y + t.action.hitbox.y, score: m.score, action: t.action.name, t });
+      // Stage 1: candidate spots (loose threshold: the right pose is found in stage 2).
+      const spots: Array<{ x: number; y: number; score: number }> = [];
+      for (const t of coarseT) {
+        for (const m of searchTemplateNccTopK(scr, t, reg, 4, 3, 40)) {
+          if (m.score * 100 > TUX_MAX_SCORE * 2.5) continue;
+          if (!spots.some((q) => Math.abs(q.x - m.x) < 16 && Math.abs(q.y - m.y) < 16)) spots.push(m);
         }
+      }
+      spots.sort((p, q) => p.score - q.score);
+      // Stage 2: every pose, ±4 px around each spot, all samples.
+      const out: Cand[] = [];
+      for (const sp of spots.slice(0, tr.tux ? 2 : 6)) {
+        let best: { x: number; y: number; score: number; t: (typeof fineT)[number] } | undefined;
+        // Each pose: a step-2 grid, then ±1 px around its own best (poses peak at slightly different offsets).
+        for (const t of fineT) {
+          let tb: { x: number; y: number; score: number } | undefined;
+          for (let dy = -6; dy <= 6; dy += 2) for (let dx = -6; dx <= 6; dx += 2) {
+            const sc: number = nccScore(scr, t, sp.x + dx, sp.y + dy, 80) * 100;
+            if (!tb || sc < tb.score) tb = { x: sp.x + dx, y: sp.y + dy, score: sc };
+          }
+          if (!tb || tb.score > TUX_MAX_SCORE * 1.6) continue;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const sc: number = nccScore(scr, t, tb.x + dx, tb.y + dy) * 100;
+            if (!best || sc < best.score) best = { x: tb.x + dx, y: tb.y + dy, score: sc, t };
+          }
+        }
+        if (!best) continue;
+        if (best.score > TUX_MAX_SCORE) continue;
+        const w = toWorld(best.x, best.y);
+        // Sprite image is drawn at (bbox - hitbox offset): recover the bounding-box position the game uses.
+        out.push({ sx: best.x, sy: best.y, wx: w.x + best.t.action.hitbox.x, wy: w.y + best.t.action.hitbox.y, score: best.score, action: best.t.action.name, t: best.t });
       }
       out.sort((p, q) => p.score - q.score);
       const distinct: Cand[] = [];
       for (const c of out) if (!distinct.some((d) => Math.abs(d.wx - c.wx) < 20 && Math.abs(d.wy - c.wy) < 20)) distinct.push(c);
-      return distinct.filter((c) => !tr!.decoys.some((d) => Math.abs(d.x - c.wx) < 8 && Math.abs(d.y - c.wy) < 8) && !this.onDecal(scr, model, camera!, c.sx, c.sy, c.t, c.score));
+      return distinct.filter((c) => !tr!.decoys.some((d) => Math.abs(d.x - c.wx) < 8 && Math.abs(d.y - c.wy) < 8) && !this.onDecal(scr, model, camera!, c.sx, c.sy, c.t, Infinity));
     };
     let cands = collect(region);
     if (!cands.length && tr.tux) cands = collect({ x0: 0, y0: 0, x1: scr.width, y1: scr.height });
@@ -371,8 +433,8 @@ export class SuperTuxPerception {
     }
     if (tr.staticSeen.size > 500) tr.staticSeen.clear();
     if (pick) {
-      scene.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: pick.action.startsWith('big'), score: pick.score };
-      tr.tux = { x: pick.wx, y: pick.wy };
+      scene.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score };
+      tr.tux = { x: pick.wx, y: pick.wy, action: pick.action };
     } else tr.tux = undefined;
     const t2 = Date.now();
     scene.timings.tuxMs = t2 - t1;

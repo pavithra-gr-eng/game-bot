@@ -52,12 +52,6 @@ export function usePoll<T>(path: string | null, intervalMs = 3000) {
   return { data, error, refresh };
 }
 
-export const GAME_ID_DEFAULT = 'mock-platformer';
-
-export function pct(x: number | undefined | null, digits = 0): string {
-  return typeof x === 'number' ? `${(x * 100).toFixed(digits)}%` : '—';
-}
-
 export function ago(iso?: string): string {
   if (!iso) return '—';
   const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);

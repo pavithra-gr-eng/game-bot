@@ -14,7 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), 'gaa-human-'));
 function harness() {
   const registry = new AdapterRegistry();
   registry.register(passiveFactory);
-  return new GameAIHarness({ dataDir: dir, registry, llm: LLM_OFF, humanLearningEvaluation: false }).init();
+  return new GameAIHarness({ dataDir: dir, registry, llm: LLM_OFF }).init();
 }
 
 describe('Human gameplay learning is recorded in detail and survives a server restart', () => {
@@ -39,7 +39,6 @@ describe('Human gameplay learning is recorded in detail and survives a server re
     const res = await app.request(`/api/games/${PASSIVE_ID}/learning`);
     expect(res.status).toBe(200);
     const d: any = await res.json();
-    expect(d.autoEvaluation).toBe(false);
     expect(d.experiences.human).toBe(4);
     expect(d.experiences.ai).toBe(0);
     expect(d.recentActions).toHaveLength(4);

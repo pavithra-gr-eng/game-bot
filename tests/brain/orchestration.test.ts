@@ -43,7 +43,7 @@ describe('Mastra Super Agent → subagent orchestration (scripted model, offline
     expect(r.orchestration?.toolsUsed).toEqual([{ agent: 'perceptionAgent', tool: 'perceive-situation', ok: true }]);
     // The Super Agent was offered every subagent as a delegation tool.
     const superPrompt = s.prompts.find((p) => p.system.startsWith('You are the Super Agent'))!;
-    for (const k of ['perceptionAgent', 'knowledgeAgent', 'rlTrainingAgent', 'strategyAgent', 'playerBehaviourAgent', 'hintAgent', 'verificationAgent']) {
+    for (const k of ['perceptionAgent', 'knowledgeAgent', 'rlLearningAgent', 'strategyAgent', 'playerBehaviourAgent', 'hintAgent', 'verificationAgent']) {
       expect(superPrompt.toolNames).toContain(`agent-${k}`);
     }
   });
@@ -54,23 +54,22 @@ describe('Mastra Super Agent → subagent orchestration (scripted model, offline
     expect(s.calls).toBeGreaterThan(before);
   });
 
-  it('reports the Brain as using the configured model with Mastra Studio disconnected', () => {
+  it('reports the Brain as using the configured model for chat', () => {
     const st = h.brain.status();
-    expect(st.studioConnected).toBe(false);
-    expect(st.superAgent.llm.model).toBe('scripted/orchestration-test');
+    expect(st.superAgent.llm.models.chat).toBe('scripted/orchestration-test');
   });
 });
 
-describe('Agent tool tracing and live-control guard', () => {
-  it('records tool use per agent and strips allowLiveControl from agent-issued tool calls', async () => {
+describe('Agent tool tracing', () => {
+  it('records tool use per agent and passes the input through unchanged', async () => {
     let seen: any;
-    const probe = createTool({ id: 'probe', description: 'probe', inputSchema: z.object({ allowLiveControl: z.boolean().optional(), x: z.number() }), execute: async (i: any) => { seen = i; return { ok: true }; } });
-    const { probe: traced } = tracedTools('rlTrainingAgent', { probe });
+    const probe = createTool({ id: 'probe', description: 'probe', inputSchema: z.object({ x: z.number() }), execute: async (i: any) => { seen = i; return { ok: true }; } });
+    const { probe: traced } = tracedTools('rlLearningAgent', { probe });
     const rc = new RequestContext();
     const trace = newTrace('superAgent');
     rc.set(ORCHESTRATION_TRACE_KEY, trace);
-    await (traced as any).execute({ allowLiveControl: true, x: 1 }, { requestContext: rc });
-    expect(seen).toEqual({ allowLiveControl: false, x: 1 });
-    expect(trace.toolsUsed).toEqual([{ agent: 'rlTrainingAgent', tool: 'probe', ok: true }]);
+    await (traced as any).execute({ x: 1 }, { requestContext: rc });
+    expect(seen).toEqual({ x: 1 });
+    expect(trace.toolsUsed).toEqual([{ agent: 'rlLearningAgent', tool: 'probe', ok: true }]);
   });
 });

@@ -11,6 +11,9 @@ const port = Number(process.env.PORT ?? 4000);
 const dataDir = resolve(process.env.DATA_DIR ?? resolve(import.meta.dirname, '../../../data'));
 
 const harness = new GameAIHarness({ dataDir, registry: registryFromEnvironment() }).init();
+// Continuous observation of the player's game and learning from it: runs as long as the server runs,
+// whether or not the web page or the chat is open.
+harness.startBackground();
 const app = createApp(harness, { corsOrigins: process.env.CORS_ORIGINS?.split(',') });
 
 const server = serve({ fetch: app.fetch, port }, (info) => {

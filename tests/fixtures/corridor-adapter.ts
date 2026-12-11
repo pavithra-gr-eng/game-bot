@@ -4,7 +4,7 @@
  * knowledge and learning data are isolated per game.
  */
 import { BaseAdapterSupport, type AdapterCapabilities, type GameAdapter, type GameAdapterFactory, type MenuCommand } from '@gaa/game-integration';
-import { conflict, type ActionSource, type FrameCapture, type GameManifest, type GameObservation, type InputBinding, type WindowInfo } from '@gaa/shared';
+import { type ActionSource, type FrameCapture, type GameManifest, type GameObservation, type InputBinding, type WindowInfo } from '@gaa/shared';
 import type { HumanInputSample } from '@gaa/game-integration';
 
 export const CORRIDOR_ID = 'corridor-puzzle';
@@ -109,33 +109,6 @@ export const corridorFactory: GameAdapterFactory = {
 };
 
 /**
- * Fixture for a real-game-like adapter WITHOUT an isolated training instance: training is only possible
- * on the live game and only with explicit permission. AI input is refused while no grant is active.
- */
-export const LIVE_ONLY_ID = 'live-only-corridor';
-export class LiveOnlyCorridorAdapter extends CorridorAdapter {
-  readonly adapterId = 'live-only-fixture';
-  granted = false;
-  aiActions = 0;
-  constructor() {
-    super(LIVE_ONLY_ID);
-    // No isolated instance exists for this game.
-    (this as { createTrainingInstance?: unknown }).createTrainingInstance = undefined;
-  }
-  getCapabilities(): AdapterCapabilities {
-    return { ...super.getCapabilities(), mock: true, isolation: 'none', trainingExecution: ['realtime'], liveControl: true, humanInput: 'ui' };
-  }
-  setControlPermission(granted: boolean) { this.granted = granted; }
-  async performAction(actionId: string, source: ActionSource) {
-    if (source === 'ai') {
-      if (!this.granted) throw conflict('AI input to the live game requires explicit permission');
-      this.aiActions++;
-    }
-    return super.performAction(actionId, source);
-  }
-}
-
-/**
  * Fixture for a game the human plays in its own window: the observer must only POLL input and state.
  * `humanPress` simulates the person pressing keys; the game advances by itself only when its window has focus.
  */
@@ -168,5 +141,4 @@ export class PassiveCorridorAdapter extends CorridorAdapter {
   createTrainingInstance(): GameAdapter { return new CorridorAdapter(PASSIVE_ID); }
 }
 
-export const liveOnlyFactory: GameAdapterFactory = { gameId: LIVE_ONLY_ID, adapterId: 'live-only-fixture', displayName: 'Live-only corridor (fixture)', isMock: true, create: () => new LiveOnlyCorridorAdapter() };
 export const passiveFactory: GameAdapterFactory = { gameId: PASSIVE_ID, adapterId: 'passive-fixture', displayName: 'Passive corridor (fixture)', isMock: true, create: () => new PassiveCorridorAdapter() };

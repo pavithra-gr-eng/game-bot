@@ -1,22 +1,18 @@
-import { Mastra } from '@mastra/core';
+import type { Mastra } from '@mastra/core';
 import type { Knowledge } from '@mastra/core/knowledge';
-import { MASTRA_SCOPES_KEY } from '@mastra/core/request-context';
-import { KNOWLEDGE_ROUTES } from '@mastra/server/server-adapter';
-import { ConsoleLogger } from '@mastra/core/logger';
 import { LibSQLStore } from '@mastra/libsql';
 import { Memory } from '@mastra/memory';
 import type { GameManifest } from '@gaa/shared';
-import { createSubagents, createSuperAgent, describeAgents } from './agents/agents';
 import { seedKnowledgeFromManifest } from './capabilities/knowledge';
 import { createGameKnowledge, gameScope, KNOWLEDGE_ID, syncGameKnowledge } from './knowledge/game-knowledge';
+import { createMastra, WORKFLOW_DESCRIPTORS } from './mastra';
+import { AGENT_KEYS, describeAgents, SuperAgentOrchestrator } from './mastra/agents';
+import { setHostBrainDeps } from './mastra/tools/context';
+import { AgentActivityMonitor } from './orchestration/activity';
+import { modelFor, modelLabel } from './llm/llm-settings';
 import type { BrainDependencies } from './ports';
-import { SuperAgentOrchestrator } from './super-agent/super-agent';
-import { setHostBrainDeps } from './tools/context';
-import { answerQuestionWorkflow } from './workflows/answer-question';
-import { fullGameHintsWorkflow } from './workflows/full-game-hints';
-import { learnFromGameplayWorkflow } from './workflows/learn-from-gameplay';
-import { situationalHintWorkflow } from './workflows/situational-hint';
-import { trainingControlWorkflow } from './workflows/training-control';
+
+export { WORKFLOW_DESCRIPTORS };
 
 export interface AIBrainOptions {
   deps: BrainDependencies;
@@ -24,64 +20,29 @@ export interface AIBrainOptions {
   mastraMemoryUrl: string;
 }
 
-export const WORKFLOW_DESCRIPTORS = [
-  { key: 'answerQuestion', id: 'answer-question', description: 'Answer player questions: RL policy → memory → LLM → uncertainty', steps: ['perceive-situation', 'consult-rl-policy', 'consult-memory', 'consult-llm', 'compose-answer'] },
-  { key: 'situationalHint', id: 'situational-hint', description: 'Manual / continuous situational hints with dedupe', steps: ['perceive-situation', 'consult-rl-and-memory', 'draft-hint', 'finalize-hint'] },
-  { key: 'fullGameHints', id: 'full-game-hints', description: 'Per-level game guide from memory and RL', steps: ['gather-learning-data', 'assemble-guide'] },
-  { key: 'learnFromGameplay', id: 'learn-from-gameplay', description: 'Learn from human gameplay (Q-updates, memory, evaluation, checkpoints)', steps: ['guard-human-source', 'update-rl-policy', 'store-gameplay-memory', 'evaluate-learning-progress'] },
-  { key: 'trainingControl', id: 'training-control', description: 'Start/continue/stop RL training', steps: ['assess-training-request', 'execute-training-command'] },
-] as const;
-
 /**
- * The AI Brain: Mastra instance (Super Agent, subagents, workflows, memory) plus the
- * Super Agent orchestrator the Harness talks to. Mastra Studio (apps/studio) serves this same instance.
+ * The AI Brain: the Mastra instance (src/mastra: Super Agent, agents, workflows, tools) plus the Super Agent's
+ * orchestrator the Harness talks to, and the live agent-activity monitor. Mastra Studio serves this same instance.
  */
 export class AIBrain {
   readonly mastra: Mastra;
   readonly superAgent: SuperAgentOrchestrator;
   readonly conversationMemory: Memory;
+  readonly activity: AgentActivityMonitor;
   private readonly mastraStorage: LibSQLStore;
   /** Mastra Knowledge: one game:<gameId> scope per game, synced from the knowledge database. */
   readonly knowledge: Knowledge;
 
   constructor(readonly options: AIBrainOptions) {
     const { deps } = options;
-    const workflows = {
-      answerQuestion: answerQuestionWorkflow,
-      situationalHint: situationalHintWorkflow,
-      fullGameHints: fullGameHintsWorkflow,
-      learnFromGameplay: learnFromGameplayWorkflow,
-      trainingControl: trainingControlWorkflow,
-    };
-    // One LibSQL store backs both agent conversation memory and Mastra's workflow run snapshots.
-    const mastraStorage = new LibSQLStore({ id: 'gaa-mastra-store', url: options.mastraMemoryUrl });
-    this.mastraStorage = mastraStorage;
-    this.conversationMemory = new Memory({ storage: mastraStorage, options: { lastMessages: 12 } });
-    this.knowledge = createGameKnowledge(mastraStorage, options.mastraMemoryUrl);
-    const subagents = createSubagents(deps.llm, this.knowledge);
-    const superAgent = createSuperAgent(deps.llm, subagents, { trainingControl: trainingControlWorkflow, fullGameHints: fullGameHintsWorkflow }, this.conversationMemory, this.knowledge);
-    this.mastra = new Mastra({
-      agents: { superAgent, ...subagents },
-      workflows,
-      storage: mastraStorage,
-      knowledge: { [KNOWLEDGE_ID]: this.knowledge },
-      server: {
-        // Studio's Knowledge page (browse + search the per-game pages).
-        apiRoutes: [...KNOWLEDGE_ROUTES] as any,
-        // Requests from Studio carry no game: give each run the scope of one game only, so games never mix.
-        // Choose the game with the x-game-id header or STUDIO_GAME_ID; default: the first real (non-mock) game.
-        middleware: [
-          async (c: any, next: () => Promise<void>) => {
-            const rc = c.get('requestContext');
-            if (rc && !rc.get(MASTRA_SCOPES_KEY)) {
-              const gameId = c.req.header('x-game-id') ?? process.env.STUDIO_GAME_ID ?? this.defaultGameId();
-              if (gameId) rc.set(MASTRA_SCOPES_KEY, [gameScope(gameId)]);
-            }
-            await next();
-          },
-        ],
-      },
-      logger: new ConsoleLogger({ name: 'Mastra', level: (process.env.MASTRA_LOG_LEVEL as any) ?? 'warn' }),
+    this.activity = deps.activity ??= new AgentActivityMonitor(() => AGENT_KEYS);
+    // One LibSQL store backs agent conversation memory, Mastra's workflow run snapshots and Knowledge.
+    this.mastraStorage = new LibSQLStore({ id: 'gaa-mastra-store', url: options.mastraMemoryUrl });
+    this.conversationMemory = new Memory({ storage: this.mastraStorage, options: { lastMessages: 12 } });
+    this.knowledge = createGameKnowledge(this.mastraStorage, options.mastraMemoryUrl);
+    this.mastra = createMastra({
+      llm: deps.llm, storage: this.mastraStorage, conversationMemory: this.conversationMemory, knowledge: this.knowledge,
+      defaultGameId: () => this.defaultGameId(),
     });
     this.superAgent = new SuperAgentOrchestrator(this.mastra, deps);
     // Requests that reach this Mastra instance without the Harness's context (Mastra Studio) use this brain's game.
@@ -117,26 +78,31 @@ export class AIBrain {
     return seedKnowledgeFromManifest(this.deps.memory, manifest);
   }
 
+  /** Registered agents with their live activity and the model the Harness selected for each. */
+  agents() {
+    const registered = Object.keys(this.mastra.listAgents());
+    const live = this.activity.snapshot();
+    return {
+      agents: describeAgents().map((a) => ({
+        ...a,
+        registered: registered.includes(a.key),
+        model: this.deps.llm.enabled ? modelLabel(modelFor(this.deps.llm, a.llmTask)) : null,
+        activity: live.agents.find((s) => s.agent === a.key)!,
+      })),
+      requests: live.requests,
+      events: live.events,
+    };
+  }
+
   status() {
-    const registeredAgents = Object.keys(this.mastra.listAgents());
     const registeredWorkflows = Object.keys(this.mastra.listWorkflows());
     const stats = this.deps.memory.workflowStats();
     return {
       framework: 'mastra',
-      studioConnected: false,
-      knowledge: { id: KNOWLEDGE_ID, scopes: this.deps.game.listGameIds().map(gameScope), vectorSearch: process.env.KNOWLEDGE_EMBEDDER ?? 'local hashed n-gram embedder' },
+      knowledge: { id: KNOWLEDGE_ID, scopes: this.deps.game.listGameIds().map(gameScope) },
       superAgent: this.superAgent.status(),
-      agents: describeAgents().map((a) => ({ ...a, registered: registeredAgents.includes(a.key) })),
-      workflows: WORKFLOW_DESCRIPTORS.map((w) => ({
-        ...w,
-        registered: registeredWorkflows.includes(w.key),
-        stats: stats.find((s) => s.workflowId === w.id) ?? null,
-      })),
-      memory: {
-        store: 'sqlite (node:sqlite)',
-        conversationStore: `libsql (${this.options.mastraMemoryUrl.startsWith('file:') ? 'file' : 'in-memory'})`,
-        counts: this.deps.memory.memoryCounts(),
-      },
+      agents: describeAgents().map((a) => ({ ...a, registered: Object.keys(this.mastra.listAgents()).includes(a.key) })),
+      workflows: WORKFLOW_DESCRIPTORS.map((w) => ({ ...w, registered: registeredWorkflows.includes(w.key), stats: stats.find((s) => s.workflowId === w.id) ?? null })),
     };
   }
 }

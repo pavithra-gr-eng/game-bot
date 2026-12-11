@@ -1,4 +1,4 @@
-import type { PolicyCheckpoint, QLearningAgent, StateEncoder, EvaluationMetrics, StoppingCriteria } from '@gaa/reinforcement-learning';
+import type { PolicyCheckpoint, QLearningAgent, StateEncoder } from '@gaa/reinforcement-learning';
 import type {
   CheckpointDTO,
   FrameCapture,
@@ -6,11 +6,10 @@ import type {
   GameObservation,
   LevelLearningStatusDTO,
   Logger,
-  TrainingConfigDTO,
-  TrainingRunDTO,
 } from '@gaa/shared';
 import type { GameMemoryStore } from './memory/game-memory-store';
 import type { LlmSettings } from './llm/llm-settings';
+import type { AgentActivityMonitor } from './orchestration/activity';
 
 /**
  * Ports are the contracts the AI Brain needs from the Harness. The Harness implements them;
@@ -22,6 +21,11 @@ export interface GameContextPort {
   /** Current observation of the human-facing game instance, or null if no game is running. */
   getObservation(gameId: string): Promise<GameObservation | null>;
   captureFrame(gameId: string): Promise<FrameCapture | null>;
+  /**
+   * Show a short message on top of the player's game window (hints). It never takes focus and never sends
+   * input to the game. Returns false when the game window is not available.
+   */
+  showMessage(gameId: string, text: string, durationMs?: number): Promise<boolean>;
 }
 
 export interface PolicyView {
@@ -40,27 +44,10 @@ export interface PolicyPort {
   getLevelStatus(gameId: string, levelId: string): LevelLearningStatusDTO;
   /** Off-policy Q-learning updates from human transitions. Rejects non-human transitions. */
   learnFromHuman(gameId: string, levelId: string, transitions: HumanTransition[]): { applied: number; skipped: number };
-  saveCheckpoint(gameId: string, levelId: string, source: CheckpointDTO['source'], metrics?: EvaluationMetrics): CheckpointDTO | null;
-  /** Greedy evaluation on an isolated instance; null if the adapter has no isolated instance. */
-  evaluate(gameId: string, levelId: string, episodes: number): Promise<EvaluationMetrics | null>;
+  saveCheckpoint(gameId: string, levelId: string, source: CheckpointDTO['source']): CheckpointDTO | null;
   /** Persist human learning (rolling working checkpoint + experience high-water mark). */
   commitHumanLearning(gameId: string, levelId: string, episodeEnded: boolean): { workingCheckpointId?: string; humanMark: number };
-  /** Evaluate human-learned progress with the training readiness criteria; may save a (trained) snapshot. */
-  evaluateHumanProgress(gameId: string, levelId: string, criteria: StoppingCriteria, opts?: { force?: boolean }): Promise<HumanLearningProgress>;
   exportCheckpoint?(checkpointId: string): PolicyCheckpoint | undefined;
-}
-
-export interface HumanLearningProgress {
-  evaluated: boolean;
-  reason: string;
-  evaluationId?: string;
-  successRate?: number;
-  consistency?: number;
-  meanReward?: number;
-  passed?: boolean;
-  consecutivePasses?: number;
-  ready?: boolean;
-  checkpointId?: string;
 }
 
 export interface HumanTransition {
@@ -74,20 +61,14 @@ export interface HumanTransition {
   tick: number;
 }
 
-export interface TrainingPort {
-  startTraining(req: { gameId: string; levelId: string; config?: Partial<TrainingConfigDTO>; resumeFromCheckpointId?: string; allowLiveControl?: boolean }): Promise<TrainingRunDTO>;
-  stopTraining(gameId: string): Promise<boolean>;
-  getActiveRun(gameId: string): TrainingRunDTO | undefined;
-  defaultConfig(gameId: string): TrainingConfigDTO;
-}
-
 export interface BrainDependencies {
   memory: GameMemoryStore;
   game: GameContextPort;
   policy: PolicyPort;
-  training: TrainingPort;
   llm: LlmSettings;
   logger: Logger;
+  /** Live agent activity (set by the AI Brain). */
+  activity?: AgentActivityMonitor;
 }
 
 export const BRAIN_CONTEXT_KEY = 'brain';

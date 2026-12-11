@@ -1,5 +1,7 @@
 import { createTool } from '@mastra/core/tools';
 import type { RequestContext } from '@mastra/core/request-context';
+import { BRAIN_CONTEXT_KEY, type BrainDependencies } from '../ports';
+import { ACTIVITY_REQUEST_KEY } from './activity';
 
 /**
  * Orchestration tracing: which agent handled an LLM request, which subagents the Super Agent
@@ -37,12 +39,14 @@ export function tracedTools(agentKey: string, tools: Record<string, AnyTool>): R
       description: t.description ?? t.id,
       inputSchema: t.inputSchema,
       outputSchema: t.outputSchema,
-      execute: async (rawInput: any, ctx: any) => {
-        // An LLM-driven agent can never authorize control of the user's live game: only an explicit user grant can.
-        const input = rawInput && typeof rawInput === 'object' && 'allowLiveControl' in rawInput ? { ...rawInput, allowLiveControl: false } : rawInput;
+      execute: async (input: any, ctx: any) => {
         const trace = currentTrace(ctx?.requestContext);
+        const rc = ctx?.requestContext as RequestContext<any> | undefined;
+        const activity = (rc?.get(BRAIN_CONTEXT_KEY) as BrainDependencies | undefined)?.activity;
+        const req = (rc?.get(ACTIVITY_REQUEST_KEY) as { requestId?: string; request?: string } | undefined) ?? {};
+        const run = () => t.execute!(input, ctx);
         try {
-          const r = await t.execute!(input, ctx);
+          const r = activity ? await activity.run(agentKey, `Running tool ${t.id}`, req, run) : await run();
           trace?.toolsUsed.push({ agent: agentKey, tool: t.id, ok: !(r && typeof r === 'object' && (r as any).error === true) });
           return r;
         } catch (e) {

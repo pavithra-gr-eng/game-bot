@@ -22,21 +22,22 @@ export const GAME_PLUGINS: GamePlugin[] = [
     detect: (env) => {
       if (process.platform !== 'win32' && !env.SUPERTUX_ALLOW_NON_WINDOWS) return null; // native bridge is Windows-only
       const install = detectSuperTux(env);
-      return install ? supertuxFactory(install, { workDir: env.SUPERTUX_INSTANCES_DIR }) : null;
+      return install ? supertuxFactory(install) : null;
     },
   },
 ];
 
 /**
  * Builds a registry from the GAME_ADAPTERS setting (comma list):
- *   "auto" (default) = the mock development game + every installed real game that is detected;
- *   "mock" = mock only; "supertux" / "mock,supertux" = explicit choice (a requested game that is not installed is logged and skipped).
+ *   "auto" (default) = every installed real game that is detected (the mock is never loaded automatically);
+ *   "mock" = the development mock only (tests); "supertux" / "mock,supertux" = explicit choice (a requested game
+ *   that is not installed is logged and skipped).
  */
 export function registryFromEnvironment(env: NodeJS.ProcessEnv = process.env): AdapterRegistry {
   const wanted = (env.GAME_ADAPTERS ?? 'auto').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   const auto = wanted.includes('auto');
   const r = new AdapterRegistry();
-  if (auto || wanted.includes('mock') || wanted.includes('mock-platformer')) r.register(mockPlatformerFactory);
+  if (wanted.includes('mock') || wanted.includes('mock-platformer')) r.register(mockPlatformerFactory);
   for (const p of GAME_PLUGINS) {
     if (!auto && !wanted.includes(p.gameId)) continue;
     try {

@@ -2,12 +2,12 @@
  * Mastra Studio entry (http://localhost:4111).
  *
  * This is NOT a separate demo: it builds the same GameAIHarness the API server builds, over the same data
- * directory, and exports its Mastra instance. Studio therefore shows the real Super Agent, its 7 subagents,
- * the 5 game workflows and the shared LibSQL storage (data/mastra-memory.db), and its tools read the real
- * game state: the knowledge database (data/game-ai.db), the level you chose in the companion
- * (data/live-context.json) and a fresh screenshot of the running SuperTux window.
+ * directory, and exports its Mastra instance (packages/ai-brain/src/mastra). Studio therefore shows the real
+ * Super Agent, the 7 agents it coordinates, the 3 workflows and the shared LibSQL storage (data/mastra-memory.db),
+ * and its tools read the real game state: the knowledge and learning database (data/game-ai.db) and a fresh
+ * screenshot of the running SuperTux window.
  *
- * Studio never controls the game: AI keyboard control needs a permission grant made in the web app.
+ * Studio never controls the game: nothing in the platform can send input to it.
  */
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';

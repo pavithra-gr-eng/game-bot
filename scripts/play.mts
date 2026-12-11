@@ -1,14 +1,14 @@
-// Player mode: one command to play SuperTux with the floating AI assistant.
+// Player mode: one command to play SuperTux with the AI assistant.
 //   npm run play
 // 1. Makes sure the background services run (starts the missing ones, hidden, logs in data/logs):
-//    API + AI Brain (:4000), assistant UI (:3000), background human learning, Mastra Studio (:4111).
-// 2. Opens SuperTux normally (your own settings; nothing is changed or sent to the game).
-// 3. Opens the existing assistant chat (Get Hint, hints every 5 s) in a small window at the top-right,
-//    kept on top of the game. The developer dashboard is not opened.
+//    API + Harness (:4000, it also observes your game and learns from your play), the web page (:3000) and
+//    Mastra Studio (:4111).
+// 2. Opens SuperTux in player mode (see below; nothing is ever sent to the game).
+// 3. Opens the player page (Active Agents, chat, game view, RL status). Hints appear on top of the game window.
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { detectSuperTux } from '@gaa/game-integration';
+import { detectSuperTux, windowsBridge } from '@gaa/game-integration';
 
 const root = resolve(import.meta.dirname, '..');
 const logs = join(root, 'data', 'logs');
@@ -17,8 +17,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const up = async (url: string) => { try { return (await fetch(url, { signal: AbortSignal.timeout(3000) })).ok; } catch { return false; } };
 
 function startHidden(name: string, script: string) {
-  const out = openSync(join(logs, `${name}.log`), 'a');
-  spawn('npm', ['run', script], { cwd: root, shell: true, detached: true, windowsHide: true, stdio: ['ignore', out, out] }).unref();
+  // A hidden console that the service and all its child processes share, so no console window ever pops up.
+  const log = join(logs, `${name}.log`);
+  const ps = `Start-Process -WindowStyle Hidden -WorkingDirectory '${root}' -FilePath cmd.exe -ArgumentList '/c npm run ${script} >> "${log}" 2>&1'`;
+  spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
   console.log(`  started ${name} (log: data/logs/${name}.log)`);
 }
 async function waitFor(name: string, url: string, seconds: number) {
@@ -29,12 +31,10 @@ async function waitFor(name: string, url: string, seconds: number) {
 
 console.log('Player mode: checking background services…');
 if (!(await up('http://localhost:4000/api/health'))) startHidden('api', 'start:server');
-if (!(await up('http://localhost:3000/companion'))) startHidden('assistant-ui', 'dev:web');
-const learner = await fetch('http://localhost:4000/api/learner').then((r) => r.json()).catch(() => null);
-if (!learner?.running) startHidden('learner', 'learner');
-if (!(await up('http://localhost:4111/api/agents'))) startHidden('studio', 'studio');
+if (!(await up('http://localhost:3000/'))) startHidden('web', 'dev:web');
+if (process.env.PLAY_STUDIO !== '0' && !(await up('http://localhost:4111/api/agents'))) startHidden('studio', 'studio');
 await waitFor('api', 'http://localhost:4000/api/health', 60);
-await waitFor('assistant-ui', 'http://localhost:3000/companion', 120);
+await waitFor('web', 'http://localhost:3000/', 120);
 
 // SuperTux pauses itself whenever its window loses focus (your config: pause_on_focusloss #t), so clicking or
 // typing in the assistant would pause the game. Player mode starts SuperTux with its own user folder
@@ -46,6 +46,12 @@ if (!install) { console.error('SuperTux is not installed (supertux2.exe not foun
 const playerDir = join(root, 'data', 'supertux-player-userdir');
 function preparePlayerUserDir() {
   mkdirSync(playerDir, { recursive: true });
+  if (!install!.userDataDir) {
+    // SuperTux was never started with your own profile: player mode starts from its defaults (only the focus setting differs).
+    if (!existsSync(join(playerDir, 'config'))) writeFileSync(join(playerDir, 'config'), '(supertux-config\n  (pause_on_focusloss #f)\n)\n');
+    else writeFileSync(join(playerDir, 'config'), readFileSync(join(playerDir, 'config'), 'utf8').replace(/\(pause_on_focusloss #[tf]\)/, '(pause_on_focusloss #f)'));
+    return;
+  }
   for (const name of readdirSync(install!.userDataDir)) {
     const src = join(install!.userDataDir, name);
     const dst = join(playerDir, name);
@@ -77,37 +83,33 @@ if (runningPids.length === 0) {
   console.log('Close SuperTux and run npm run play again to fix that.');
 }
 
-// The assistant chat window: top-right, on top of the game.
+// The player page: Active Agents, chat, game view and RL status (hints themselves appear on the game window).
 const browser = [
   join(process.env['ProgramFiles(x86)'] ?? 'C:/Program Files (x86)', 'Microsoft/Edge/Application/msedge.exe'),
   join(process.env.ProgramFiles ?? 'C:/Program Files', 'Microsoft/Edge/Application/msedge.exe'),
   join(process.env.ProgramFiles ?? 'C:/Program Files', 'Google/Chrome/Application/chrome.exe'),
 ].find((p) => existsSync(p));
-const url = 'http://localhost:3000/companion?view=chat';
+const url = 'http://localhost:3000/';
 if (!browser) { console.log(`Open ${url} in a browser for the assistant.`); process.exit(0); }
-const W = Number(process.env.ASSISTANT_WIDTH ?? 400);
-const H = Number(process.env.ASSISTANT_HEIGHT ?? 640);
-const area = spawnSync('powershell.exe', ['-NoProfile', '-Command', 'Add-Type -AssemblyName System.Windows.Forms; $a=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; "$($a.Right) $($a.Top)"'], { encoding: 'utf8' });
-const [right, top] = (area.stdout || '1920 0').trim().split(/\s+/).map(Number);
-const x = right - W - 10;
-const y = top + 10;
 const profile = join(root, 'data', 'assistant-window-profile');
 mkdirSync(profile, { recursive: true });
-spawn(browser, [`--app=${url}`, `--user-data-dir=${profile}`, `--window-size=${W},${H}`, `--window-position=${x},${y}`, '--no-first-run', '--no-default-browser-check'], { detached: true, stdio: 'ignore' }).unref();
+if (process.env.PLAY_MAIN_WINDOW !== '0') spawn(browser, [`--app=${url}`, `--user-data-dir=${profile}`, '--window-size=1280,860', '--no-first-run', '--no-default-browser-check'], { detached: true, stdio: 'ignore' }).unref();
 
-// Keep it on top and at the top-right (SetWindowPos HWND_TOPMOST, no activation).
-const exe = browser.split(/[\\/]/).pop()!.replace(/\.exe$/i, '');
-const pin = `
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class W { [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f); }
-'@
-for ($i = 0; $i -lt 80; $i++) {
-  $p = Get-Process ${exe} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*Game AI*' -or $_.MainWindowTitle -like '*companion*' -or $_.MainWindowTitle -like '*localhost:3000*' } | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-  if ($p) { [void][W]::SetWindowPos($p.MainWindowHandle, [IntPtr](-1), ${x}, ${y}, ${W}, ${H}, 0x0010); "pinned:" + $p.MainWindowTitle; exit 0 }
-  Start-Sleep -Milliseconds 250
+// Floating chat: a small window kept on top beside the SuperTux window (it never touches the game window).
+const bridge = windowsBridge();
+const game = (await bridge.listWindows({ title: 'SuperTux' }).catch(() => [])).find((w) => w.className === 'SDL_app' && w.width > 0);
+const area = await bridge.workArea().catch(() => ({ x: 0, y: 0, width: 1920, height: 1080 }));
+const W = 320;
+const H = game ? Math.min(game.height, area.height) : Math.min(720, area.height);
+const X = game && game.x + game.width + W <= area.x + area.width ? game.x + game.width : area.x + area.width - W;
+const Y = game ? Math.max(area.y, game.y) : area.y;
+spawn(browser, [`--app=${url}chat`, `--user-data-dir=${profile}`, `--window-size=${W},${H}`, `--window-position=${X},${Y}`, '--no-first-run', '--no-default-browser-check'], { detached: true, stdio: 'ignore' }).unref();
+let chatWin;
+for (let i = 0; i < 40 && !chatWin; i++) {
+  await sleep(250);
+  chatWin = (await bridge.listWindows({ title: 'SuperTux Buddy Chat' }).catch(() => []))[0];
 }
-"not-found"`;
-const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', pin], { encoding: 'utf8' });
-console.log((r.stdout || '').includes('pinned:') ? 'Assistant open at the top-right, kept on top of the game.' : 'Assistant window opened (could not pin it on top).');
-console.log('Have fun! Pick your level in the assistant so it knows where you are. Your play is learned from in the background.');
+// Edge may still move its new window while the page loads: pin it a few times.
+if (chatWin) for (const wait of [0, 800, 2000, 4000]) { await sleep(wait); await bridge.pinTopmost(chatWin.hwnd, { x: X, y: Y, w: W, h: H }).catch(() => false); }
+console.log(`Assistant page opened (${url}) and the floating chat is beside the game. Have fun!`);
+process.exit(0);

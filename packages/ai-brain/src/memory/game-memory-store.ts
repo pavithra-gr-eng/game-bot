@@ -281,6 +281,12 @@ export class GameMemoryStore {
     return this.all('SELECT type, COUNT(*) c FROM gameplay_events WHERE game_id=? AND source=? GROUP BY type ORDER BY c DESC', gameId, source).map((r) => ({ type: String(r.type), count: Number(r.c) }));
   }
 
+  /** Event counts per level (deaths, completions, restarts... per level). */
+  gameplayEventCountsByLevel(gameId: string, source: 'human' | 'ai' = 'human'): Array<{ levelId: string; type: string; count: number }> {
+    return this.all('SELECT level_id, type, COUNT(*) c FROM gameplay_events WHERE game_id=? AND source=? GROUP BY level_id, type', gameId, source)
+      .map((r) => ({ levelId: String(r.level_id ?? ''), type: String(r.type), count: Number(r.c) }));
+  }
+
   recentGameplayEvents(gameId: string, limit = 50): Array<{ id: number; sessionId: string; levelId: string | null; type: string; entityType: string | null; cause: string | null; x: number | null; y: number | null; createdAt: string }> {
     return this.all('SELECT * FROM gameplay_events WHERE game_id=? ORDER BY id DESC LIMIT ?', gameId, limit).map((r) => ({
       id: Number(r.id), sessionId: String(r.session_id), levelId: (r.level_id as string) ?? null, type: String(r.type), entityType: (r.entity_type as string) ?? null,

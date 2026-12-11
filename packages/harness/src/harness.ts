@@ -4,24 +4,21 @@ import { AIBrain, GameMemoryStore, resolveLlmSettings, type BrainDependencies, t
 import { AdapterRegistry, BaseAdapterSupport, mockPlatformerFactory, type MenuCommand } from '@gaa/game-integration';
 import {
   badRequest,
-  conflict,
   createLogger,
   globalLogBuffer,
   notFound,
   type ChatResponse,
-  type FullGameHints,
   type HintResponse,
   type LogLevel,
-  type TrainingConfigDTO,
   type WindowInfo,
   type GameObservation,
 } from '@gaa/shared';
-import { ControlPermissions } from './control-permissions';
+import { AutoHints } from './auto-hints';
 import { GameplayObserver } from './gameplay-observer';
 import { GameSessionManager } from './game-session-manager';
+import { LiveGameWatcher } from './live-game-watcher';
 import { ModeController } from './mode-controller';
 import { PolicyRegistry } from './policy-registry';
-import { TrainingManager } from './training-manager';
 
 export interface HarnessConfig {
   /** Directory for persistent data. Ignored when inMemory is true. */
@@ -30,32 +27,40 @@ export interface HarnessConfig {
   inMemory?: boolean;
   registry?: AdapterRegistry;
   llm?: LlmSettings;
-  /** Evaluate human-learned policies automatically with AI episodes in an isolated game instance (default true). */
-  humanLearningEvaluation?: boolean;
   /** Write each game's knowledge into Mastra Knowledge at start-up (default: on for file-backed harnesses; KNOWLEDGE_SYNC=off disables). */
   syncKnowledge?: boolean;
 }
 
 /**
- * The AI Harness — central controller. It owns game sessions, modes, training jobs and
- * persistence, and delegates all intelligence to the AI Brain (Super Agent + workflows).
+ * The AI Harness: the central controller. It owns the games, watches the player's game continuously, records
+ * human gameplay for learning, and sends every request (chat, hints, learning batches) to the Super Agent, which
+ * decides which agents, tools and LLM handle it. The AI never plays: no input is ever sent to a game.
  */
+export interface ChatLogEntry { id: number; role: 'user' | 'ai' | 'hint'; text: string; at: string }
+
 export class GameAIHarness {
   readonly registry: AdapterRegistry;
   readonly memory: GameMemoryStore;
   readonly modes = new ModeController();
   readonly games: GameSessionManager;
   readonly policies: PolicyRegistry;
-  readonly training: TrainingManager;
   readonly brain: AIBrain;
   readonly observer: GameplayObserver;
-  readonly permissions = new ControlPermissions();
+  readonly watcher: LiveGameWatcher;
+  readonly autoHints: AutoHints;
   private readonly levelContexts = new Map<string, string>();
+  /** One shared chat history per game (the floating chat and the web page show the same conversation). */
+  private readonly chatLogs = new Map<string, ChatLogEntry[]>();
+  private chatSeq = 0;
+  private readonly recentTips = new Map<string, string[]>();
   private readonly contextInflight = new Map<string, Promise<GameObservation | null>>();
   private readonly persistContext: boolean;
   private readonly autoSyncKnowledge: boolean;
+  readonly dataDir: string;
+  readonly startedAt = new Date();
+  private log = createLogger('harness');
 
-  /** The level the player said they are playing, shared through the data dir with other processes (e.g. Mastra Studio). */
+  /** The level the player said they are playing, shared through the data dir with other processes (Mastra Studio). */
   private get liveContextFile() { return join(this.dataDir, 'live-context.json'); }
   private saveLiveContexts(): void {
     if (!this.persistContext) return;
@@ -73,9 +78,6 @@ export class GameAIHarness {
       }
     } catch { /* no shared context yet */ }
   }
-  readonly dataDir: string;
-  readonly startedAt = new Date();
-  private log = createLogger('harness');
 
   constructor(config: HarnessConfig = {}) {
     const dataDir = config.dataDir ?? join(process.cwd(), 'data');
@@ -85,27 +87,27 @@ export class GameAIHarness {
     this.registry = config.registry ?? defaultRegistry();
     this.memory = new GameMemoryStore(config.inMemory ? ':memory:' : join(dataDir, 'game-ai.db'));
     this.games = new GameSessionManager(this.registry);
-    this.policies = new PolicyRegistry(this.memory, this.games, this.modes);
-    const instancesDir = join(config.inMemory ? join(dataDir, '.tmp') : dataDir, 'instances');
-    this.policies.instancesDir = instancesDir;
-    this.policies.autoEvaluateHuman = config.humanLearningEvaluation ?? process.env.HUMAN_LEARNING_EVALUATION !== 'off';
-    this.training = new TrainingManager(this.memory, this.games, this.policies, this.modes, this.permissions, instancesDir);
+    this.policies = new PolicyRegistry(this.memory, this.games);
+    // The Harness selects the LLM for each task (chat / hints) from its configuration.
     const llm = config.llm ?? resolveLlmSettings();
     const deps: BrainDependencies = {
       memory: this.memory,
       llm,
       logger: createLogger('brain'),
       policy: this.policies,
-      training: this.training,
       game: {
         listGameIds: () => this.games.list().map((g) => g.gameId),
         getManifest: (gameId) => this.games.get(gameId).manifest,
-        // Real games played in their own window: when no observation session is running, take a fresh
-        // screenshot + perception so chat answers and hints use the current game state.
+        // The latest observation of the player's game (continuously refreshed while they play).
         getObservation: (gameId) => this.currentContext(gameId),
         captureFrame: async (gameId) => {
           const a = this.games.get(gameId).adapter;
           return a.isRunning() ? a.captureFrame() : null;
+        },
+        showMessage: async (gameId, text, durationMs) => {
+          const a = this.games.get(gameId).adapter;
+          if (!a.showMessage) return false;
+          try { return await a.showMessage(text, durationMs); } catch (e) { this.log.warn('Could not show the hint on the game window', { gameId, error: String(e) }); return false; }
         },
       },
     };
@@ -114,16 +116,12 @@ export class GameAIHarness {
       mastraMemoryUrl: config.inMemory ? ':memory:' : `file:${join(dataDir, 'mastra-memory.db').replace(/\\/g, '/')}`,
     });
     this.observer = new GameplayObserver(this.brain, this.memory, this.games, this.modes, this.policies);
+    this.watcher = new LiveGameWatcher(this);
+    this.autoHints = new AutoHints((gameId, previous, sessionId) => this.hint(gameId, 'continuous', previous, sessionId), (gameId) => this.friendlyTip(gameId));
     this.modes.onChange((gameId, mode, prev) => this.log.info(`Mode ${prev} → ${mode}`, { gameId }));
-    // Permission to control the user's live game is propagated to adapters; they refuse live input otherwise.
-    this.permissions.onChange((gameId, granted) => {
-      if (this.registry.has(gameId)) this.games.get(gameId).adapter.setControlPermission?.(granted);
-    });
   }
 
   init(): this {
-    const recovered = this.memory.recoverInterruptedRuns();
-    if (recovered) this.log.warn('Marked interrupted training runs as stopped', { recovered });
     for (const rt of this.games.init()) {
       const n = this.brain.registerGame(rt.manifest, rt.adapter.adapterId);
       this.log.info('Game registered', { gameId: rt.gameId, adapter: rt.adapter.adapterId, knowledgeSeeded: n, mock: rt.manifest.isMock });
@@ -133,7 +131,13 @@ export class GameAIHarness {
     return this;
   }
 
-  /** Write every game's knowledge (documentation + learned gameplay + RL status) into Mastra Knowledge, one scope per game. */
+  /** Start the background services: continuous observation of the player's game and learning from it. */
+  startBackground(): this {
+    this.watcher.start();
+    return this;
+  }
+
+  /** Write every game's knowledge (documentation + learned gameplay) into Mastra Knowledge, one scope per game. */
   async syncKnowledge(gameIds = this.games.list().map((g) => g.gameId)) {
     const results = [];
     for (const gameId of gameIds) {
@@ -153,17 +157,11 @@ export class GameAIHarness {
     return this.games.get(gameId);
   }
 
-  // ── Games & sessions ─────────────────────────────────────────────────────
+  // ── Games ────────────────────────────────────────────────────────────────
   listGames() {
     return this.games.list().map((g) => ({
-      gameId: g.gameId,
-      name: g.manifest.name,
-      genre: g.manifest.genre,
-      adapterId: g.adapter.adapterId,
-      isMock: g.manifest.isMock,
-      running: g.adapter.isRunning(),
-      mode: this.modes.get(g.gameId),
-      levels: g.manifest.levels,
+      gameId: g.gameId, name: g.manifest.name, isMock: g.manifest.isMock, running: g.adapter.isRunning(), mode: this.modes.get(g.gameId),
+      levels: g.manifest.levels.map((l) => ({ id: l.id, name: l.name, index: l.index })),
     }));
   }
 
@@ -171,28 +169,9 @@ export class GameAIHarness {
     return this.game(gameId).manifest;
   }
 
-  /** Status file of the background human-learning service (apps/learner), written every few seconds. */
-  get learnerStatusFile() { return join(this.dataDir, 'learner-status.json'); }
-
-  learnerStatus(): { running: boolean; pid?: number; updatedAt?: string; games?: Record<string, unknown> } {
-    try {
-      const s = JSON.parse(readFileSync(this.learnerStatusFile, 'utf8'));
-      let alive = false;
-      try { process.kill(s.pid, 0); alive = true; } catch { alive = false; }
-      return { ...s, running: alive && Date.now() - Date.parse(s.updatedAt) < 30_000 };
-    } catch {
-      return { running: false };
-    }
-  }
-
+  /** Start observing a game (the live-game watcher does this automatically for games played in their own window). */
   async startPlay(gameId: string, opts: { attachOnly?: boolean } = {}) {
-    const rt = this.game(gameId);
-    // One recorder per game: while the background learning service records a game played in its own window,
-    // a second recorder here would store every step twice.
-    const learner = this.learnerStatus();
-    if (learner.running && learner.pid !== process.pid && rt.adapter.getCapabilities().humanInput === 'os-polling') {
-      throw conflict('The background learning service is already recording this game; your play is being learned from.');
-    }
+    this.game(gameId);
     const observation = await this.observer.start(gameId, opts);
     return { observation, session: this.observer.session(gameId) };
   }
@@ -202,6 +181,7 @@ export class GameAIHarness {
     return { stopped: await this.observer.stop(gameId) };
   }
 
+  /** UI-driven games only (the development mock in tests): one human action through our UI. */
   async playInput(gameId: string, input: { actionId?: string; keys?: string[] }) {
     const rt = this.game(gameId);
     let actionId = input.actionId;
@@ -218,85 +198,82 @@ export class GameAIHarness {
     return { observation, session: this.observer.session(gameId) };
   }
 
-  async observation(gameId: string) {
-    this.game(gameId);
-    return { observation: await this.games.currentObservation(gameId), session: this.observer.session(gameId), mode: this.modes.get(gameId) };
-  }
-
   async frame(gameId: string) {
     const a = this.game(gameId).adapter;
+    if (!a.isRunning() && a.getCapabilities().windowDetection) await a.detectWindow().catch(() => undefined);
     return a.isRunning() ? a.captureFrame() : null;
   }
 
-  // ── Chat & hints (routed to the AI Brain) ───────────────────────────────
-  chat(gameId: string, message: string, sessionId?: string): Promise<ChatResponse> {
+  // ── Chat & hints (routed to the Super Agent) ─────────────────────────────
+  async chat(gameId: string, message: string, sessionId?: string): Promise<ChatResponse> {
     this.game(gameId);
     if (!message?.trim()) throw badRequest('message is required');
-    return this.brain.superAgent.chat({ kind: 'chat', gameId, message: message.trim().slice(0, 1000), sessionId });
+    const q = message.trim().slice(0, 1000);
+    this.addChatLog(gameId, 'user', q);
+    try {
+      const r = await this.brain.superAgent.chat({ kind: 'chat', gameId, message: q, sessionId });
+      this.addChatLog(gameId, 'ai', r.answer);
+      return r;
+    } catch (e) {
+      this.addChatLog(gameId, 'ai', `Sorry, I could not answer that right now.`);
+      throw e;
+    }
   }
 
-  hint(gameId: string, mode: 'manual' | 'continuous', previousFingerprint?: string, sessionId?: string): Promise<HintResponse> {
+  async hint(gameId: string, mode: 'manual' | 'continuous', previousFingerprint?: string, sessionId?: string): Promise<HintResponse> {
     this.game(gameId);
-    return this.brain.superAgent.hint({ kind: 'hint', gameId, mode, previousFingerprint, sessionId });
+    const r = await this.brain.superAgent.hint({ kind: 'hint', gameId, mode, previousFingerprint, sessionId });
+    if (!r.unchanged && r.hint?.text) this.addChatLog(gameId, 'hint', r.hint.text);
+    return r;
   }
 
-  fullHints(gameId: string): Promise<FullGameHints> {
+  /** Shared chat history (questions, answers and hints), oldest first; `after` returns only newer entries. */
+  chatLog(gameId: string, after = 0): ChatLogEntry[] {
     this.game(gameId);
-    return this.brain.superAgent.fullHints({ kind: 'full_hints', gameId });
+    return (this.chatLogs.get(gameId) ?? []).filter((e) => e.id > after);
   }
 
-  // ── Training ─────────────────────────────────────────────────────────────
-  async startTraining(gameId: string, req: { levelId: string; config?: Partial<TrainingConfigDTO>; resumeFromCheckpointId?: string; resume?: boolean; allowLiveControl?: boolean }) {
-    this.game(gameId);
-    // Mode control is a Harness responsibility: training and human observation never overlap.
-    const mode = this.modes.get(gameId);
-    if (mode !== 'idle') throw conflict(`Cannot start training while ${gameId} is ${mode}.${mode === 'observing' ? ' Stop the gameplay session first.' : ''}`, { mode });
-    return this.brain.superAgent.training({
-      kind: 'training', action: 'start', gameId, levelId: req.levelId, config: req.config as Record<string, number | string> | undefined,
-      resumeFromCheckpointId: req.resumeFromCheckpointId, resume: req.resume, allowLiveControl: req.allowLiveControl,
-    });
-  }
-
-  // ── Live-game control permission (explicit user approval) ───────────────
-  grantControl(gameId: string, opts: { ttlMs?: number; reason?: string } = {}) {
-    const rt = this.game(gameId);
-    if (!rt.adapter.getCapabilities().liveControl) throw badRequest(`${rt.manifest.name} cannot be controlled through its live window.`);
-    return this.permissions.grant(gameId, opts);
-  }
-
-  revokeControl(gameId: string) {
-    this.game(gameId);
-    return { revoked: this.permissions.revoke(gameId) };
+  private addChatLog(gameId: string, role: ChatLogEntry['role'], text: string): void {
+    const log = this.chatLogs.get(gameId) ?? [];
+    log.push({ id: ++this.chatSeq, role, text, at: new Date().toISOString() });
+    if (log.length > 300) log.splice(0, log.length - 300);
+    this.chatLogs.set(gameId, log);
   }
 
   /**
-   * Live-game status for the dashboard: window detection only (never launches or touches the game), the level the
-   * player said they are playing, observation session and control permission.
+   * Automatic hints when nothing new is ahead: a fresh, friendly tip (encouragement or a real game fact),
+   * never the same as the last few, shown on the game window and in the chat.
    */
-  async liveStatus(gameId: string) {
-    const rt = this.game(gameId);
-    this.ensureLiveContext(gameId);
-    const caps = rt.adapter.getCapabilities();
-    let window: WindowInfo = { found: false };
-    if (caps.windowDetection && !caps.mock) {
-      try { window = await rt.adapter.detectWindow(); } catch (e) { this.log.warn('Window detection failed', { gameId, error: String(e) }); }
-    }
-    return {
-      ...this.controlStatus(gameId), window, running: rt.adapter.isRunning(), levelContext: this.levelContexts.get(gameId) ?? null,
-      session: this.observer.session(gameId), mode: this.modes.get(gameId), screenshot: caps.screenshot, mock: caps.mock,
-    };
+  private async friendlyTip(gameId: string): Promise<{ text: string; delivered: boolean } | null> {
+    const recent = this.recentTips.get(gameId) ?? [];
+    const facts = this.memory.listKnowledge(gameId).filter((k) => ['enemy', 'obstacle', 'strategy', 'control'].includes(k.category) && k.content.length < 150);
+    const openers = ['Hey buddy! 😊', 'Psst, dude! 🤫', 'Quick tip, pal! 💡', 'Ohh, good to know! 🧠', 'Heads up, champ! 👀', 'Pro tip, dude! 😎', 'Little secret! 🤐', 'Ooh, listen up! 🐧'];
+    const cheers = [
+      "You're doing great, dude! Keep that momentum going! 💪", 'Take your time, buddy, every jump counts! 🦘', "I'm right here watching your back! 🐧",
+      'Ooh shiny! Collect those coins, they add up fast! 🪙', 'Pro tip: a running jump goes much farther! 🏃', "Stuck? Ask me anything in the chat, I'm happy to help! 💬",
+      'Nice moves, dude! Keep an eye out for enemies ahead. 👀', 'Breathe, aim, jump. You can totally do this! 🌟',
+    ];
+    const pool: string[] = [...cheers];
+    for (const k of facts) pool.push(`${openers[Math.floor(Math.random() * openers.length)]} ${k.title}: ${k.content}`);
+    const options = pool.filter((t) => !recent.some((r) => r === t));
+    if (!options.length) return null;
+    const pick = options[Math.floor(Math.random() * options.length)];
+    const text = pick.length > 160 ? `${pick.slice(0, 157)}...` : pick;
+    this.recentTips.set(gameId, [...recent, pick].slice(-12));
+    const a = this.games.get(gameId).adapter;
+    let delivered = false;
+    if (a.showMessage && a.isRunning()) { try { delivered = await a.showMessage(text, 4500); } catch { delivered = false; } }
+    this.addChatLog(gameId, 'hint', text);
+    return { text, delivered };
   }
 
-  controlStatus(gameId: string) {
-    const rt = this.game(gameId);
-    const caps = rt.adapter.getCapabilities();
-    return {
-      gameId, liveControlSupported: caps.liveControl, grant: this.permissions.get(gameId), isolation: caps.isolation,
-      trainingExecution: caps.trainingExecution, humanInput: caps.humanInput,
-    };
+  /** Automatic hints on the game window about every 5 s (fresh observation each time, nothing repeated). */
+  setAutoHints(gameId: string, enabled: boolean, intervalMs?: number) {
+    this.game(gameId);
+    return enabled ? this.autoHints.enable(gameId, intervalMs) : this.autoHints.disable(gameId);
   }
 
-  /** Real games: which level the player says they are playing (context for perception and learning). */
+  /** Which level the player is playing (optional: the level on screen is recognised automatically). */
   setLevelContext(gameId: string, levelId: string | undefined) {
     const rt = this.game(gameId);
     if (levelId && !rt.manifest.levels.some((l) => l.id === levelId)) throw badRequest(`Unknown level ${levelId}`);
@@ -307,75 +284,11 @@ export class GameAIHarness {
     return { levelId: levelId ?? null };
   }
 
-  stopTraining(gameId: string) {
-    this.game(gameId);
-    return this.brain.superAgent.training({ kind: 'training', action: 'stop', gameId });
-  }
-
-  trainingOverview(gameId: string) {
-    const rt = this.game(gameId);
-    return {
-      gameId,
-      mode: this.modes.get(gameId),
-      activeRun: this.training.getActiveRun(gameId) ?? null,
-      defaultConfig: this.training.defaultConfig(gameId),
-      levels: rt.manifest.levels.map((l) => ({ ...this.policies.getLevelStatus(gameId, l.id), name: l.name, index: l.index })),
-    };
-  }
-
-  listRuns(gameId: string, levelId?: string) {
-    this.game(gameId);
-    return this.memory.listTrainingRuns(gameId, levelId);
-  }
-
-  runDetail(gameId: string, runId: string, maxPoints = 400) {
-    const run = this.memory.getTrainingRun(runId);
-    if (!run || run.gameId !== gameId) throw notFound(`Training run ${runId}`);
-    return {
-      run,
-      episodes: this.memory.listEpisodes(runId, { maxPoints }),
-      evaluations: this.memory.listEvaluations(gameId, { runId }).reverse(),
-      checkpoints: this.memory.listCheckpoints(gameId, run.levelId).filter((c) => c.runId === runId),
-    };
-  }
-
-  listEvaluations(gameId: string, levelId?: string) {
-    this.game(gameId);
-    return this.memory.listEvaluations(gameId, { levelId });
-  }
-
-  listCheckpoints(gameId: string, levelId?: string) {
-    this.game(gameId);
-    return this.memory.listCheckpoints(gameId, levelId);
-  }
-
-  /** Make a stored checkpoint the active policy for its level (checkpoint management). */
-  activateCheckpoint(gameId: string, checkpointId: string) {
-    this.game(gameId);
-    const c = this.memory.getCheckpoint(checkpointId);
-    if (!c || c.gameId !== gameId) throw notFound(`Checkpoint ${checkpointId}`);
-    if (this.training.isTraining(gameId)) throw badRequest('Stop training before switching checkpoints');
-    this.policies.setAgent(gameId, c.levelId, this.policies.restore(gameId, c.id), c.id);
-    return { activated: c };
-  }
-
-  // ── Knowledge & history ──────────────────────────────────────────────────
-  knowledge(gameId: string, category?: KnowledgeCategory) {
-    this.game(gameId);
-    return this.memory.listKnowledge(gameId, { category });
-  }
-
-  objects(gameId: string) {
-    this.game(gameId);
-    return this.memory.listEntityKnowledge(gameId);
-  }
-
   /**
-   * Current game state for the assistant and the companion page. Real games played in their own window: when no
-   * observation session is running, a fresh screenshot + perception is taken (nothing is launched or sent to the game).
+   * The latest game state for the agents. While the player plays, the observer refreshes it continuously; otherwise
+   * a fresh screenshot + perception is taken (nothing is launched or sent to the game).
    */
   async currentContext(gameId: string): Promise<GameObservation | null> {
-    // Concurrent callers (companion page polling, assistant requests) share one screenshot + perception pass.
     const inflight = this.contextInflight.get(gameId);
     if (inflight) return inflight;
     const p = this.observeContext(gameId).finally(() => this.contextInflight.delete(gameId));
@@ -386,21 +299,133 @@ export class GameAIHarness {
   private async observeContext(gameId: string): Promise<GameObservation | null> {
     const rt = this.games.get(gameId);
     const caps = rt.adapter.getCapabilities();
-    if (caps.screenshot && !caps.mock && !this.observer.isObserving(gameId) && this.modes.get(gameId) === 'idle') {
-      this.ensureLiveContext(gameId);
-      // Attach to the player's game window if it is open (screenshots only; nothing is launched or sent).
-      if (!rt.adapter.isRunning() && caps.windowDetection) await rt.adapter.detectWindow().catch(() => undefined);
+    if (this.observer.isObserving(gameId)) {
+      // Continuous observation is running: its latest observation is at most one tick old.
+      const fresh = this.observer.latest(gameId, 1500);
+      if (fresh) return fresh;
     }
-    if (caps.screenshot && !caps.mock && rt.adapter.isRunning() && !this.observer.isObserving(gameId) && this.modes.get(gameId) === 'idle') {
-      try {
-        const obs = await rt.adapter.observe();
-        this.games.remember(gameId, obs);
-        return obs;
-      } catch (e) {
-        this.log.warn('Fresh observation failed', { gameId, error: String(e) });
+    if (caps.screenshot && !caps.mock && !this.observer.isObserving(gameId)) {
+      this.ensureLiveContext(gameId);
+      if (!rt.adapter.isRunning() && caps.windowDetection) await rt.adapter.detectWindow().catch(() => undefined);
+      if (rt.adapter.isRunning()) {
+        try {
+          const obs = await rt.adapter.observe();
+          this.games.remember(gameId, obs);
+          return obs;
+        } catch (e) {
+          this.log.warn('Fresh observation failed', { gameId, error: String(e) });
+        }
       }
     }
     return this.games.currentObservation(gameId);
+  }
+
+  /** Live game status for the player's page: window, level on screen, observation, observed frame rate. */
+  async liveStatus(gameId: string) {
+    const rt = this.game(gameId);
+    const caps = rt.adapter.getCapabilities();
+    let window: WindowInfo = { found: false };
+    if (caps.windowDetection && !caps.mock) {
+      try { window = await rt.adapter.detectWindow(); } catch (e) { this.log.warn('Window detection failed', { gameId, error: String(e) }); }
+    }
+    const a = rt.adapter as { currentLevel?: string; currentLevelDetected?: boolean };
+    return {
+      gameId, name: rt.manifest.name, window, running: rt.adapter.isRunning(), mock: caps.mock, overlay: !!caps.overlay,
+      level: a.currentLevel ? { id: a.currentLevel, name: rt.manifest.levels.find((l) => l.id === a.currentLevel)?.name ?? a.currentLevel, detected: !!a.currentLevelDetected } : null,
+      observing: this.observer.isObserving(gameId), observation: this.watcher.stats(gameId), autoHints: this.autoHints.status(gameId),
+      levels: rt.manifest.levels.map((l) => ({ id: l.id, name: l.name, index: l.index })),
+    };
+  }
+
+  /**
+   * The small RL status: current episode on this level, hazards observed in it, progress, and what learning is
+   * doing. Every number comes from the observer's live session or the learning database.
+   */
+  rlStatus(gameId: string) {
+    const rt = this.game(gameId);
+    const ep = this.observer.episode(gameId);
+    const levelId = ep?.levelId ?? (rt.adapter as { currentLevel?: string }).currentLevel ?? this.levelContexts.get(gameId);
+    const level = levelId ? this.policies.getLevelStatus(gameId, levelId) : null;
+    const counts = levelId ? this.memory.gameplayEventCountsByLevel(gameId, 'human').filter((c) => c.levelId === levelId) : [];
+    const ended = counts.filter((c) => c.type === 'player_died' || c.type === 'level_complete').reduce((a, c) => a + c.count, 0);
+    const lastLearning = this.observer.lastLearning as { at?: string; policyUpdates?: number } | null;
+    const watch = this.watcher.stats(gameId);
+    let status: string;
+    let state: 'learning' | 'waiting' | 'idle';
+    if (!this.observer.isObserving(gameId)) {
+      state = 'idle';
+      status = watch.windowFound ? 'SuperTux found: starting to observe…' : 'Waiting for SuperTux to start';
+    } else if (!ep?.inLevel) {
+      state = 'waiting';
+      status = 'Watching: waiting for a level on screen';
+    } else if (!ep.focused) {
+      state = 'waiting';
+      status = 'Paused learning: SuperTux does not have focus';
+    } else {
+      state = 'learning';
+      status = 'Learning from your play';
+    }
+    return {
+      gameId, state, status,
+      level: levelId ? { id: levelId, name: rt.manifest.levels.find((l) => l.id === levelId)?.name ?? levelId } : null,
+      // Episodes on this level = recorded deaths + completions (persisted), the current one is the next.
+      episode: levelId ? ended + 1 : null,
+      hazardsObserved: ep?.hazards ?? 0,
+      hazardTypes: ep?.hazardTypes ?? [],
+      progress: ep?.progress ?? null,
+      bestProgress: ep?.bestProgress ?? null,
+      deathsThisSession: ep?.deaths ?? 0,
+      learned: level ? { states: level.states, humanTransitions: level.humanTransitions } : null,
+      completions: levelId ? this.completionEvidence(gameId, levelId) : null,
+      deathsRecorded: counts.filter((c) => c.type === 'player_died').reduce((a, c) => a + c.count, 0),
+      trained: levelId ? this.trainedCriteria(gameId, levelId, level) : null,
+      lastUpdate: lastLearning?.at ?? null,
+    };
+  }
+
+  /** Recorded level completions for a level, by evidence source (observed on screen vs. SuperTux savegame). */
+  private completionEvidence(gameId: string, levelId: string) {
+    const rows = this.memory.db.prepare("SELECT cause, COUNT(*) AS n, MAX(created_at) AS last FROM gameplay_events WHERE game_id=? AND level_id=? AND type='level_complete' AND source='human' GROUP BY cause")
+      .all(gameId, levelId) as Array<{ cause: string | null; n: number; last: string }>;
+    const bySave = rows.filter((r) => (r.cause ?? '').startsWith('savegame'));
+    return {
+      total: rows.reduce((a, r) => a + r.n, 0),
+      observedOnScreen: rows.filter((r) => !(r.cause ?? '').startsWith('savegame')).reduce((a, r) => a + r.n, 0),
+      fromSavegame: bySave.reduce((a, r) => a + r.n, 0),
+      last: rows.map((r) => r.last).sort().pop() ?? null,
+    };
+  }
+
+  /**
+   * Explicit, checkable criteria for calling a level "trained" from human play alone. Savegame completions are
+   * evidence that the player finished the level, not RL successes, so they do not count toward these criteria.
+   */
+  private trainedCriteria(gameId: string, levelId: string, level: { states: number; humanTransitions: number } | null) {
+    const ev = this.completionEvidence(gameId, levelId);
+    const criteria = [
+      { name: 'Recorded human transitions', target: 1500, actual: level?.humanTransitions ?? 0 },
+      { name: 'Learned situations (states)', target: 150, actual: level?.states ?? 0 },
+      { name: 'Completions observed during recorded play', target: 3, actual: ev.observedOnScreen },
+    ].map((c) => ({ ...c, met: c.actual >= c.target }));
+    return { met: criteria.every((c) => c.met), criteria };
+  }
+
+  /** Live agent activity: which agent is running / waiting / done and on what, plus the Super Agent's recent plans. */
+  agents() {
+    const llm = this.brain.deps.llm;
+    return {
+      harness: {
+        llm: { enabled: llm.enabled, reason: llm.reason },
+        observing: this.games.list().filter((g) => this.observer.isObserving(g.gameId)).map((g) => ({ gameId: g.gameId, ...this.watcher.stats(g.gameId) })),
+      },
+      ...this.brain.agents(),
+    };
+  }
+
+  // ── Knowledge & history (Mastra Studio / diagnostics) ────────────────────
+  knowledge(gameId: string, category?: KnowledgeCategory) {
+    this.game(gameId);
+    return this.memory.listKnowledge(gameId, { category });
   }
 
   /** Human-gameplay learning: what was recorded (persisted in the game database) and what the policy learned from it. */
@@ -409,64 +434,22 @@ export class GameAIHarness {
     return {
       gameId,
       database: join(this.dataDir, 'game-ai.db'),
-      autoEvaluation: this.policies.autoEvaluateHuman,
       experiences: this.memory.experienceCounts(gameId),
-      levels: rt.manifest.levels.map((l) => ({ ...this.policies.getLevelStatus(gameId, l.id), name: l.name, index: l.index })).filter((l) => l.humanTransitions > 0 || l.levelId === this.levelContexts.get(gameId)),
+      levels: rt.manifest.levels.map((l) => ({ ...this.policies.getLevelStatus(gameId, l.id), name: l.name, index: l.index })).filter((l) => l.humanTransitions > 0),
       eventCounts: this.memory.gameplayEventCounts(gameId, 'human'),
       recentEvents: this.memory.recentGameplayEvents(gameId, 40),
       recentActions: this.memory.recentPlayerActions(gameId, 'human', 60),
-      actions: this.memory.actionHistogram(gameId, 'human'),
       deathCauses: this.memory.deathCauses(gameId),
       sessions: this.memory.listSessions(gameId, { mode: 'human', limit: 20 }),
       activeSession: this.observer.session(gameId),
     };
   }
 
-  gameplayHistory(gameId: string) {
-    this.game(gameId);
-    return {
-      sessions: this.memory.listSessions(gameId, { mode: 'human', limit: 50 }),
-      actions: this.memory.actionHistogram(gameId, 'human'),
-      deathCauses: this.memory.deathCauses(gameId),
-      strategies: this.memory.listStrategies(gameId, { limit: 30 }),
-      questions: this.memory.listQuestions(gameId, 30),
-      hints: this.memory.listHints(gameId, 30),
-      counts: this.memory.memoryCounts(gameId),
-    };
-  }
-
-  // ── Status & observability ───────────────────────────────────────────────
   async status() {
-    const games = await Promise.all(
-      this.games.list().map(async (g) => ({
-        gameId: g.gameId,
-        name: g.manifest.name,
-        adapterId: g.adapter.adapterId,
-        isMock: g.manifest.isMock,
-        running: g.adapter.isRunning(),
-        capabilities: g.adapter.getCapabilities(),
-        window: await g.adapter.detectWindow(),
-        mode: this.modes.info(g.gameId),
-        session: this.observer.session(g.gameId),
-      })),
-    );
     return {
-      harness: {
-        status: 'running',
-        startedAt: this.startedAt.toISOString(),
-        uptimeSec: Math.round((Date.now() - this.startedAt.getTime()) / 1000),
-        activeTrainingRuns: games.filter((g) => this.training.isTraining(g.gameId)).map((g) => this.training.getActiveRun(g.gameId)),
-        activeSessions: games.filter((g) => g.session).length,
-        responsibilities: ['mode control', 'game sessions', 'training orchestration', 'readiness decisions', 'request routing to AI Brain', 'hint coordination', 'per-game isolation'],
-      },
+      harness: { status: 'running', startedAt: this.startedAt.toISOString(), uptimeSec: Math.round((Date.now() - this.startedAt.getTime()) / 1000) },
       brain: this.brain.status(),
-      games,
-      reinforcementLearning: {
-        algorithm: 'Q-learning (tabular, off-policy)',
-        valueFunction: 'QTable implementing ActionValueFunction (DQN can implement the same interface — not implemented yet)',
-        stateEncoder: 'observation-features@1 (game-agnostic, entity-kind based)',
-        levels: this.games.list().flatMap((g) => g.manifest.levels.map((l) => ({ ...this.policies.getLevelStatus(g.gameId, l.id), name: l.name }))),
-      },
+      games: this.listGames(),
     };
   }
 
@@ -474,13 +457,9 @@ export class GameAIHarness {
     return globalLogBuffer.list(opts);
   }
 
-  workflowRuns(opts: { gameId?: string; workflowId?: string; limit?: number }) {
-    return { persisted: this.memory.listWorkflowRuns(opts), recent: this.brain.superAgent.recentTraces(opts.limit ?? 50) };
-  }
-
   async shutdown(): Promise<void> {
-    this.permissions.revokeAll();
-    await this.training.shutdown();
+    this.autoHints.stopAll();
+    await this.watcher.stop();
     for (const g of this.games.list()) {
       if (this.observer.isObserving(g.gameId)) await this.observer.stop(g.gameId);
       if (g.adapter.isRunning()) await g.adapter.shutdown();
@@ -490,9 +469,9 @@ export class GameAIHarness {
   }
 }
 
+/** Registry used when none is given (tests): the development mock only. The server builds it from the installed games. */
 export function defaultRegistry(): AdapterRegistry {
   const r = new AdapterRegistry();
-  // DEVELOPMENT ONLY: the mock adapter. Real games (e.g. SuperTux) are registered here later.
   r.register(mockPlatformerFactory);
   return r;
 }

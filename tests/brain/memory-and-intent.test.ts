@@ -70,8 +70,8 @@ describe('Intent classification (Super Agent routing)', () => {
     ['How do I defeat this enemy?', 'enemy'],
     ['How do I cross this gap?', 'obstacle'],
     ['What should I do next?', 'next_step'],
-    ['Is the AI trained for this level?', 'training_status'],
-    ['I keep dying here', 'stuck'],
+    ['What have you learned about this level?', 'learned'],
+    ['Why did I die?', 'why_died'],
     ['What is the objective of this level?', 'level_info'],
     ['hello there', 'general'],
   ])('%s → %s', (q, intent) => {

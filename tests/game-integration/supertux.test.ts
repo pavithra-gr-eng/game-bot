@@ -1,16 +1,14 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   actionForControls, decodePng, DEFAULT_KEYMAP, detectSuperTux, downscaleRgb, encodePngRgb, keyToVk, makeTemplate,
   registryFromEnvironment, searchTemplateTopK, SuperTuxAdapter, vkToKey, type SuperTuxControl,
 } from '@gaa/game-integration';
 import { parseSExpr, writeSExpr } from '../../packages/game-integration/src/adapters/supertux/sexpr';
 import { Tileset, TileFlag } from '../../packages/game-integration/src/adapters/supertux/tileset';
-import { decodeTiles, instrumentLevel, parseLevel, terrainObstacles } from '../../packages/game-integration/src/adapters/supertux/level';
-import { bridgeScript, inputFile } from '../../packages/game-integration/src/adapters/supertux/bridge-script';
-import { parseTelemetry, telemetryFromSavegame, TelemetryTracker } from '../../packages/game-integration/src/adapters/supertux/telemetry';
+import { decodeTiles, parseLevel, terrainObstacles } from '../../packages/game-integration/src/adapters/supertux/level';
 import { readKeymap } from '../../packages/game-integration/src/adapters/supertux/controls';
 import { sdlScancodeToKey } from '../../packages/game-integration/src/native/keys';
 
@@ -98,67 +96,6 @@ describe('SuperTux data parsing', () => {
     expect(obs).toEqual([{ id: 'wall_6_4', kind: 'obstacle', type: 'wall', position: { x: 6, y: 4 }, size: { w: 1, h: 1 } }]);
     // Past the wall: the solid spike block at x=12 is the next obstacle ahead, the wall is behind.
     expect(terrainObstacles(lv, { x: 224, y: 128, w: 32, h: 32 }).map((e) => e.id)).toEqual(['wall_12_4', 'wall_6_4']);
-  });
-
-  it('instruments a copy of the level with the bridge script and the same enemy names', () => {
-    const { text, badguyNames } = instrumentLevel(LEVEL, (names) => bridgeScript(names), { removeCheckpoints: true, removeEndSequence: true });
-    expect(badguyNames).toEqual(['gaa_snowball_0', 'gaa_mrbomb_1']);
-    expect(text).toContain('(name "gaa_snowball_0")');
-    expect(text).not.toContain('firefly');
-    expect(text).not.toContain('endsequence');
-    expect(text).toContain('setup();'); // the level's own init script is kept, bridge appended
-    expect(text).toContain('gaa_tel');
-    // The re-written level still parses to the same model.
-    const again = parseLevel(text, Tileset.parse(TILESET));
-    expect(again.badguyNames).toEqual(badguyNames);
-  });
-
-  it('writes the bridge input file with the sequence number last', () => {
-    const f = inputFile({ seq: 7, keys: ['right', 'jump'], dt: 0.1, speed: 3, idleSpeed: 3, cmdSeq: 0 });
-    expect(f).toContain('gaa_keys <- ["right","jump"]');
-    expect(f.trim().endsWith('gaa_seq <- 7;')).toBe(true);
-  });
-});
-
-describe('SuperTux telemetry and events', () => {
-  const level = parseLevel(LEVEL, Tileset.parse(TILESET));
-  const tel = (o: Partial<Record<string, string | number>>) =>
-    [o.life ?? 1, o.ack ?? 1, o.tick ?? 1, o.x ?? 64, o.y ?? 128, o.vx ?? 0, o.vy ?? 0, o.coins ?? 0, o.bonus ?? 'none', o.action ?? 'small-stand-right', o.badguys ?? '0,320,128 1,400,128'].join(';');
-
-  it('parses telemetry lines and save games', () => {
-    const t = parseTelemetry(tel({ x: 100.5, badguys: '0,320,128 1' }))!;
-    expect(t.x).toBe(100.5);
-    expect(t.badguys).toEqual([{ index: 0, x: 320, y: 128 }, { index: 1 }]);
-    expect(parseTelemetry('garbage')).toBeNull();
-    const save = `(supertux-savegame (state (gaa_tel "${tel({ coins: 3 })}") (gaa_life 1)))`;
-    expect(telemetryFromSavegame(save)?.coins).toBe(3);
-  });
-
-  it('derives coin, enemy, progress, death and completion events', () => {
-    const tr = new TelemetryTracker('supertux', 'test', level);
-    const o1 = tr.observe(parseTelemetry(tel({ x: 64 }))!);
-    expect(o1.screen).toBe('playing');
-    expect(o1.player?.position).toEqual({ x: 2, y: 4 });
-    expect(o1.entities.some((e) => e.id === 'gaa_snowball_0' && e.active)).toBe(true);
-    const o2 = tr.observe(parseTelemetry(tel({ x: 128, y: 96, coins: 1, badguys: '1,400,128' }))!);
-    const types = o2.events.map((e) => e.type);
-    expect(types).toEqual(expect.arrayContaining(['coin_collected', 'enemy_defeated', 'progress']));
-    expect(o2.entities.some((e) => e.id === 'coin_4_3')).toBe(false); // collected coin no longer reported
-    const o3 = tr.observe(parseTelemetry(tel({ x: 140, action: 'gameover', badguys: '1,400,128' }))!);
-    expect(o3.done).toBe(true);
-    expect(o3.outcome).toBe('failure');
-    expect(o3.events.some((e) => e.type === 'player_died')).toBe(true);
-    const tr2 = new TelemetryTracker('supertux', 'test', level);
-    const won = tr2.observe(parseTelemetry(tel({ x: 560 }))!);
-    expect(won.outcome).toBe('success');
-    expect(won.events.some((e) => e.type === 'level_complete')).toBe(true);
-  });
-
-  it('reports a fall below the level as a death', () => {
-    const tr = new TelemetryTracker('supertux', 'test', level);
-    const o = tr.observe(parseTelemetry(tel({ x: 270, y: 6 * 32 + 40 }))!);
-    expect(o.done).toBe(true);
-    expect(o.events.find((e) => e.type === 'player_died')).toBeTruthy();
   });
 });
 
@@ -251,58 +188,23 @@ describe('Installed-game registration', () => {
 const install = process.platform === 'win32' ? detectSuperTux() : null;
 const realGame = !!install && existsSync(install.exe) && !process.env.SKIP_REAL_GAME_TESTS;
 
-describe.skipIf(!realGame)('Real SuperTux (isolated instance)', () => {
-  const work = mkdtempSync(join(tmpdir(), 'gaa-stx-test-'));
-  afterAll(() => { try { rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* best effort */ } });
-
+describe.skipIf(!realGame)('Real SuperTux (observation only)', () => {
   it('exposes a real manifest from the installed game data', () => {
     const a = new SuperTuxAdapter({ install: install! });
     const m = a.getManifest();
     expect(m.isMock).toBe(false);
     expect(m.levels.length).toBeGreaterThan(10);
     expect(m.levels.some((l) => l.id === 'welcome_antarctica')).toBe(true);
-    expect(a.getCapabilities().isolation).toBe('separate-process');
+    const caps = a.getCapabilities();
+    expect(caps.isolation).toBe('none');
+    expect(caps.liveControl).toBe(false);
+    expect(caps.trainingExecution).toEqual([]);
   });
 
-  it('refuses to send input to the live game without permission', async () => {
+  it('never sends input to the game, for any source', async () => {
     const a = new SuperTuxAdapter({ install: install! });
-    await expect(a.performAction('right', 'ai')).rejects.toThrow(/permission/);
-    await expect(a.sendInput([{ device: 'keyboard', key: 'Space', kind: 'click' }], 'ai')).rejects.toThrow(/permission/);
-    await expect(a.performAction('right', 'human')).rejects.toThrow();
+    await expect(a.performAction('right', 'ai')).rejects.toThrow(/never/i);
+    await expect(a.performAction('right', 'human')).rejects.toThrow(/never/i);
+    await expect(a.sendInput([{ device: 'keyboard', key: 'Space', kind: 'click' }], 'ai')).rejects.toThrow(/never/i);
   });
-
-  it('runs an isolated episode with AI actions, telemetry and screenshot perception', async () => {
-    const { windowsBridge } = await import('@gaa/game-integration');
-    const fg = await windowsBridge().foreground();
-    const a = new SuperTuxAdapter({ install: install!, workDir: work });
-    const inst = a.createTrainingInstance({ execution: { mode: 'frame-step' }, instanceId: 'vitest' }) as import('@gaa/game-integration').SuperTuxTrainingInstance;
-    try {
-      const o0 = await inst.navigateMenu({ type: 'select_level', levelId: 'welcome_antarctica' }, 'ai');
-      expect(o0.screen).toBe('playing');
-      await expect(inst.performAction('right', 'human')).rejects.toThrow(/AI actions/);
-      // Perception is used on a stream of frames (tracking), as in the live adapter: compare with the game's telemetry.
-      const { SuperTuxPerception, SuperTuxData } = await import('@gaa/game-integration');
-      const p = new SuperTuxPerception(new SuperTuxData(install!.dataDir));
-      const errs: number[] = [];
-      let recognised = 0;
-      let o = o0;
-      for (let i = 0; i < 15 && !o.done; i++) {
-        o = await inst.performAction('run_right', 'ai');
-        if (o.done) break;
-        const frame = await inst.captureRaw();
-        const truth = inst.telemetry!;
-        const scene = p.perceive(frame, 'welcome_antarctica');
-        if (scene.recognised) recognised++;
-        if (scene.tux) errs.push(Math.hypot(scene.tux.x - truth.x, scene.tux.y - truth.y));
-      }
-      expect(o.player!.position.x).toBeGreaterThan(o0.player!.position.x + 3);
-      expect(recognised).toBeGreaterThan(5);
-      expect(errs.length).toBeGreaterThan(5);
-      errs.sort((x, y) => x - y);
-      expect(errs[Math.floor(errs.length / 2)]).toBeLessThan(16); // median Tux position error in pixels
-      expect(await windowsBridge().foreground()).toBe(fg); // the instance never took focus
-    } finally {
-      await inst.shutdown();
-    }
-  }, 90_000);
 });

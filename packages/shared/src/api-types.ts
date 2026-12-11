@@ -66,6 +66,8 @@ export interface ChatResponse {
   recommendedAction?: RecommendedAction;
   /** Present when the LLM was used: the answering agent, its subagent delegations and the tools executed. */
   orchestration?: OrchestrationTraceDTO;
+  /** The Super Agent's plan: which agents it chose, why, and the model the Harness selected. */
+  plan?: { agents: string[]; reason: string; model?: string };
 }
 
 export interface OrchestrationTraceDTO {
@@ -90,6 +92,8 @@ export interface HintResponse {
   unchanged: boolean;
   /** Withheld because the same hint was already shown recently (continuous mode never repeats). */
   suppressedRepeat?: boolean;
+  /** Whether the hint was shown on top of the game window. */
+  delivered?: boolean;
 }
 
 export interface FullGameHintSection {

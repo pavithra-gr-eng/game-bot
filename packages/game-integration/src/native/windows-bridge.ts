@@ -6,9 +6,9 @@ import { AppError } from '@gaa/shared';
 
 /**
  * Thin client for the Windows native bridge (windows-bridge.ps1): a long-running PowerShell helper with
- * window discovery, background window capture (PrintWindow), window-targeted input (PostMessage to ONE
- * window, never global SendInput), keyboard-state polling (GetAsyncKeyState, used to OBSERVE the human)
- * and process launch without focus stealing. Generic: nothing here knows about any particular game.
+ * window discovery, background window capture (PrintWindow), keyboard-state polling (GetAsyncKeyState, used to
+ * OBSERVE the human) and a click-through hint overlay that never takes focus. It cannot send input to any window.
+ * Generic: nothing here knows about any particular game.
  */
 export interface NativeWindow {
   hwnd: number;
@@ -95,6 +95,9 @@ export class WindowsBridge {
   }
   isAlive(hwnd: number): Promise<boolean> { return this.call<boolean>('alive', { hwnd }); }
   foreground(): Promise<number> { return this.call<number>('foreground'); }
+  /** Keep one of the assistant's own windows (the floating chat) on top at this place; never used on the game. */
+  pinTopmost(hwnd: number, r: { x: number; y: number; w: number; h: number }): Promise<boolean> { return this.call<boolean>('pin', { hwnd, ...r }); }
+  workArea(): Promise<{ x: number; y: number; width: number; height: number }> { return this.call('workArea'); }
 
   /** Capture a window's client area (also when it is in the background, not when minimized). */
   async capture(hwnd: number, opts: { scale?: number; pngPath?: string } = {}): Promise<RgbImage> {
@@ -102,19 +105,16 @@ export class WindowsBridge {
     return { width: r.width, height: r.height, rgb: Buffer.from(r.rgb, 'base64') };
   }
 
-  /** Post a key event to one window. */
-  postKey(hwnd: number, vk: number, down: boolean): Promise<boolean> { return this.call<boolean>('key', { hwnd, vk, down }); }
-  postClick(hwnd: number, x: number, y: number, right = false): Promise<boolean> { return this.call<boolean>('click', { hwnd, x, y, right }); }
   /** Which of these virtual keys are physically held right now (observing the human; sends nothing). */
   keysDown(vks: number[]): Promise<number[]> { return this.call<number[]>('keysDown', { vks }); }
-  cursor(): Promise<{ x: number; y: number }> { return this.call('cursor'); }
-  moveWindow(hwnd: number, x: number, y: number): Promise<boolean> { return this.call<boolean>('move', { hwnd, x, y }); }
-
-  /** Launch a process without activating its window. Returns the process id. */
-  launch(exe: string, args: string, cwd: string, env: Record<string, string> = {}): Promise<number> {
-    const envPairs = Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n');
-    return this.call<number>('launch', { exe, args, cwd, env: envPairs }, 30_000);
+  /**
+   * Show `text` centred at the top of the screen rectangle (x, y, width) for durationMs, in a topmost overlay that is
+   * click-through and never activated: the game keeps keyboard focus and receives no input.
+   */
+  showOverlay(o: { text: string; x: number; y: number; width: number; durationMs: number }): Promise<boolean> {
+    return this.call<boolean>('overlay', { text: o.text, x: o.x, y: o.y, width: o.width, ms: o.durationMs });
   }
+  hideOverlay(): Promise<boolean> { return this.call<boolean>('overlayHide'); }
 
   close(): void {
     if (this.proc) {

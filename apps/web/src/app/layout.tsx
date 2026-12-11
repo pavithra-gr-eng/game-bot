@@ -1,19 +1,15 @@
 import type { Metadata } from 'next';
 import './globals.css';
-import { Nav } from '@/components/Nav';
 
 export const metadata: Metadata = {
-  title: 'Game AI Harness',
-  description: 'Game AI learning and assistance platform — Harness, AI Brain, reinforcement learning',
+  title: 'SuperTux AI Assistant',
+  description: 'Game AI Harness: active agents, chat, live game view and learning status',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body>
-        <Nav />
-        {children}
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

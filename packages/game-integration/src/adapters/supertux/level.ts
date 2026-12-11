@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { EntityKind, GameEntity } from '@gaa/shared';
-import { child, children, head, numbersOf, numProp, parseSExpr, prop, setProp, str, writeSExpr, type SExpr, type SList } from './sexpr';
+import { child, children, head, numbersOf, numProp, parseSExpr, prop, type SList } from './sexpr';
 import { TileFlag, type Tileset } from './tileset';
 
 export const TILE = 32;
@@ -174,7 +174,6 @@ export function parseLevel(src: string, tileset: Tileset, file = ''): LevelModel
       if (typeof sprite === 'string' && /\.png$/i.test(sprite)) decals.push({ x, y, z: numProp(o, 'z-pos', 50), image: sprite.replace(/^\/+/, '') });
     }
     if (BADGUYS[h]) {
-      // Same naming as instrumentLevel(), so perception, telemetry and memory refer to the same enemy.
       const id = `gaa_${h}_${bg++}`;
       badguyNames.push(id);
       entities.push({ id, kind: BADGUYS[h].kind, type: h, position: at, px: { x, y }, behaviour: BADGUYS[h].behaviour });
@@ -267,50 +266,4 @@ export function attrAt(level: LevelModel, px: number, py: number): number {
   const ty = Math.floor(py / TILE);
   if (tx < 0 || ty < 0 || tx >= level.widthTiles || ty >= level.heightTiles) return 0;
   return level.attrs[ty * level.widthTiles + tx];
-}
-
-/**
- * Produce a copy of a level for an ISOLATED training instance: every badguy gets a stable name so the
- * bridge script can report its position, and the sector's init-script is prefixed with the bridge script.
- * The player's own data files are never modified: the copy is written into the training instance's user dir.
- */
-export interface InstrumentOptions {
-  /** Remove checkpoints so every episode restarts at the level start (deterministic episodes). */
-  removeCheckpoints?: boolean;
-  /** Remove end-sequence triggers: completion is detected from the goal position and the level never leaves to the world map. */
-  removeEndSequence?: boolean;
-}
-
-export function instrumentLevel(src: string, bridgeScript: string | ((badguyNames: string[]) => string), opts: InstrumentOptions = {}): { text: string; badguyNames: string[] } {
-  const exprs = parseSExpr(src);
-  const root = exprs.find((e) => e.t === 'list' && head(e) === 'supertux-level') as SList | undefined;
-  if (!root) throw new Error('Not a SuperTux level');
-  const badguyNames: string[] = [];
-  for (const sector of children(root, 'sector')) {
-    const isMain = sector === mainSector(root);
-    let n = 0;
-    sector.items = sector.items.filter((o) => {
-      if (o.t !== 'list') return true;
-      const h = head(o);
-      if (opts.removeCheckpoints && (h === 'firefly' || h === 'checkpoint')) return false;
-      if (opts.removeEndSequence && h === 'sequencetrigger' && /end|stop/.test(String(prop(o, 'sequence') ?? ''))) return false;
-      return true;
-    });
-    for (const o of sector.items) {
-      if (o.t !== 'list') continue;
-      const h = head(o);
-      if (!h || !BADGUYS[h] || !isMain) continue;
-      const name = `gaa_${h}_${n++}`;
-      setProp(o, 'name', str(name));
-      badguyNames.push(name);
-    }
-    if (isMain) {
-      const existing = prop(sector, 'init-script');
-      const original = typeof existing === 'string' ? existing : '';
-      // The bridge is appended after the level's own init script (which normally only sets up the level).
-      const script = typeof bridgeScript === 'function' ? bridgeScript(badguyNames) : bridgeScript;
-      setProp(sector, 'init-script', str(`${original}\n${script}`));
-    }
-  }
-  return { text: writeSExpr(exprs as SExpr[]), badguyNames };
 }

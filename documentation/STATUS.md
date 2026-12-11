@@ -1,48 +1,24 @@
-# Implementation status
+# Status
 
-Status as of 2026-12-10.
+As of 2026-12-11. SuperTux 0.7.0 on Windows 11.
 
-## Phases
+## Verified
 
-| # | Phase | Status |
-|---|---|---|
-| 1 | Architecture and shared types | Done |
-| 2 | Game integration layer and mock adapter | Done |
-| 3 | Reinforcement learning core | Done (tabular Q-learning; DQN is an interface only) |
-| 4 | Persistent memory | Done |
-| 5 | AI Brain on Mastra (agents, tools, workflows, memory) | Done (Mastra Studio intentionally not connected) |
-| 6 | Harness and HTTP API | Done |
-| 7 | Dashboard, game view, floating chat and hints | Done |
-| 8 | Tests and documentation | Done |
-
-Files were written in dependency order rather than strictly by phase number.
-
-## Tested
-
-`npm test` runs 66 tests, all passing. `npm run typecheck` is clean.
-
-| Suite | Covers |
+| Check | How |
 |---|---|
-| `tests/rl/q-learning.test.ts` | Action space, Q-table, Q-learning update maths, terminal handling, ε decay and exploration, hyperparameter validation, checkpoint round-trip and mismatch rejection, evaluation summary, readiness requiring consecutive passes (a high episode count alone is not enough), max episodes, patience, experience buffer. |
-| `tests/rl/encoder-rewards-training.test.ts` | State encoding (distance buckets, independence from absolute position, screens), reward parts and overrides. A **real training run on mock level 1** goes from an untrained policy to a greedy policy that passes readiness. Also: running out of episodes is not reported as ready, and training can be aborted. |
-| `tests/game-integration/mock-adapter.test.ts` | Mock labelling, controls, menu flow, pit death, jumping a pit, coins and events, source validation, key-to-action resolution, isolated training instances, seeded reproducibility, adapter registry (register, replace, not found). |
-| `tests/brain/memory-and-intent.test.ts` | Per-game knowledge isolation, knowledge upsert, separation of human and AI experience, outcome stats, a single best checkpoint per level, recovery of interrupted runs, intent classification for 9 question types, source priority. |
-| `tests/harness/harness.test.ts` | End to end through the harness. Before training: every level reads not trained; chat answers from memory or says it is uncertain; no RL answer is given for an untrained level; human play is recorded only as human; 409 conflicts between modes; input validation; full-game guide. Then: training level 1 to readiness, with AI data recorded only as AI and other levels and games untouched; RL-sourced chat answers; continuous-hint deduplication; resuming from the best checkpoint as `continuing_learning` and stopping. Finally, training a **second, structurally different game** through the same harness. |
-| `tests/server/api.test.ts` | Health and status (`studioConnected: false`), games and manifest, 404/400/409 mapping, a play session with chat, hint and frame, training, knowledge, history and observability endpoints. |
+| Super Agent plans and coordinates every request; agents registered under `src/mastra` | tests/brain/orchestration (scripted model); Mastra Studio lists the Super Agent + 7 agents and 3 workflows |
+| Web app has only Game View, Active Agents, Chat, RL Learning Status | production build; screenshot against the live API |
+| Continuous capture of the real SuperTux window | live check: ~3 screenshots/s in background capture |
+| Get Hint shown on top of the real game window | live check and a desktop screenshot: overlay shown in ~40 ms, API round trip ~200-600 ms |
+| Automatic hints about every 5 s, no repeats | live check (1 shown, 3 suppressed as unchanged); tests for subject de-duplication |
+| Clicking, typing, hints never take focus or send input | foreground window sampled every 250 ms during live checks: never changed; adapter refuses all input (test) |
+| No AI input recorded; RL from human play only; persistence and replay after restart | tests (mock, corridor and passive fixtures) |
+| Current level detected on the real game | SuperTux savegame (Tux's world-map dot when the level is entered) |
 
-Also checked manually:
-- `npm run dev` starts both servers.
-- All five dashboard pages return 200.
-- The API answers chat with on-disk storage.
-- `npm run build:web` succeeds.
+## Not yet working or not verified
 
-## Not tested or incomplete
-
-- **LLM path.** Never exercised against a real model; tests run with the LLM disabled. The code handles timeouts and failures by falling back to an "uncertain" answer, but the quality of LLM answers is unverified.
-- **DQN.** Only the seam exists (`ActionValueFunction`, plus a vector in `EncodedState`). There is no neural network.
-- **UI interaction.** Pages were checked to render (HTTP 200) and the production build passes. Dragging and resizing the chat, the keyboard game controls and the charts have not been tested in a browser or by automated UI tests.
-- **Real games.** None are integrated, by design. SuperTux and other games await your approval.
-- **Mastra Studio.** Not connected, by design; this waits for your explicit request.
-- **Learning from human play.** It updates the Q-table off-policy, but the tests check how human data is recorded and tagged, not whether policy quality improves from human play alone.
-- **Level 3 of the mock** ("Twin Pits"). It needs about 2,750 episodes to become ready. Training it was verified in an earlier manual run, not in the automated suite, to keep the tests fast.
-- **Intermittent test-startup error.** Twice, the first `vitest run` after editing files failed every suite at load time with `Cannot read properties of undefined (reading 'config')`. Rerunning passed. It did not happen again in more than 10 later runs, including runs right after edits. The likely cause is vitest's dependency cache being written while workers start. If it appears, rerun, or use `npx vitest run --no-file-parallelism`.
+- **Tux and enemy perception on real SuperTux 0.7 frames is unreliable.** On a captured Welcome to Antarctica frame, the camera match is ambiguous and the Tux sprite matches with score 45 against the acceptance limit of 38. Until this is fixed, no human transitions are recorded from the real game, so the RL status stays at "waiting for a level on screen". The threshold was not loosened, because false matches would feed fake learning.
+- **Learning from real human play** (therefore also its persistence on the real game) is unverified for the reason above; it is verified on the test fixtures.
+- **LLM chat and LLM-written hints** are untested against a real model: no API key was configured. Without one, answers come from game knowledge and learned data.
+- Screenshot-only level identification cannot tell levels apart (many share the same tiles); it is only a fallback.
+- `npm run play` end to end (player-mode SuperTux plus the app window) was not run in this session; its parts were run separately.

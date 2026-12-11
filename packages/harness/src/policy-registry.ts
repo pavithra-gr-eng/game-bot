@@ -1,22 +1,7 @@
-import type { BrainDependencies, GameMemoryStore, HumanLearningProgress, HumanTransition, PolicyPort, PolicyView } from '@gaa/ai-brain';
-import {
-  ActionSpace,
-  createCheckpoint,
-  evaluatePolicy,
-  evaluationPasses,
-  evaluationScore,
-  QLearningAgent,
-  restoreAgent,
-  type EvaluationMetrics,
-  type PolicyCheckpoint,
-  type StateEncoder,
-  type StoppingCriteria,
-} from '@gaa/reinforcement-learning';
-import { createLogger, newId, type CheckpointDTO, type GameObservation, type LevelLearningStatusDTO, type TrainingStatus } from '@gaa/shared';
-import { join } from 'node:path';
-import { AdapterEnvironment } from './environment-bridge';
+import type { BrainDependencies, GameMemoryStore, HumanTransition, PolicyPort, PolicyView } from '@gaa/ai-brain';
+import { ActionSpace, createCheckpoint, QLearningAgent, restoreAgent, type PolicyCheckpoint, type StateEncoder } from '@gaa/reinforcement-learning';
+import { createLogger, type CheckpointDTO, type GameObservation, type LevelLearningStatusDTO, type TrainingStatus } from '@gaa/shared';
 import type { GameSessionManager } from './game-session-manager';
-import type { ModeController } from './mode-controller';
 
 interface Entry {
   agent: QLearningAgent;
@@ -26,39 +11,23 @@ interface Entry {
   humanMark: number;
   /** Human transitions applied to this agent over its lifetime. */
   humanUpdates: number;
-  /** Human episodes completed since the last human-learning evaluation. */
-  humanEpisodesSinceEval: number;
 }
-
-export interface TrainingActivity {
-  runId: string;
-  levelId: string;
-  phase: 'training' | 'evaluation';
-  resumed: boolean;
-}
-
-/** Evaluation run id used for human-learning evaluations of a level (they are not part of an AI training run). */
-export const humanEvalRunId = (levelId: string) => `human:${levelId}`;
 
 /**
- * Holds the live Q-learning policies per (game, level), loads them from checkpoints, applies and
- * persists human-gameplay learning, evaluates it, and derives the training status of each level.
+ * Holds the live Q-learning policies per (game, level), loads them from checkpoints, applies and persists
+ * learning from HUMAN gameplay, and derives the learning status of each level. The AI never plays: there is no
+ * training run or evaluation episode here.
  */
 export class PolicyRegistry implements PolicyPort {
   private entries = new Map<string, Entry>();
   private actionSpaces = new Map<string, ActionSpace>();
   private log = createLogger('harness.policy');
-  /** Set by the TrainingManager so status reflects live runs. */
-  activity = new Map<string, TrainingActivity>();
   /** Levels currently being played by a human (gameId → levelId). */
   observing = new Map<string, string>();
-  /** Root directory for private files of isolated game instances (set by the Harness). */
-  instancesDir?: string;
 
   constructor(
     private readonly memory: GameMemoryStore,
     private readonly sessions: GameSessionManager,
-    private readonly modes: ModeController,
   ) {}
 
   private key(gameId: string, levelId: string) {
@@ -98,7 +67,7 @@ export class PolicyRegistry implements PolicyPort {
         const agent = this.restorePayload(gameId, payload);
         entry = {
           agent, checkpointId: ckpt.id, trained: this.hasTrainedCheckpoint(gameId, levelId),
-          humanMark: payload.meta?.humanExperienceMark ?? 0, humanUpdates: payload.meta?.humanUpdates ?? 0, humanEpisodesSinceEval: 0,
+          humanMark: payload.meta?.humanExperienceMark ?? 0, humanUpdates: payload.meta?.humanUpdates ?? 0
         };
       } catch (e) {
         this.log.error('Failed to restore checkpoint; ignoring it', { checkpointId: ckpt.id, error: String(e) });
@@ -108,7 +77,7 @@ export class PolicyRegistry implements PolicyPort {
       // No usable checkpoint: only build a policy if asked to, or if there is human experience to replay.
       const pendingHuman = this.memory.maxExperienceId(gameId, levelId, 'human');
       if (!create && !pendingHuman) return null;
-      entry = { agent: new QLearningAgent(this.actionSpace(gameId)), trained: false, humanMark: 0, humanUpdates: 0, humanEpisodesSinceEval: 0 };
+      entry = { agent: new QLearningAgent(this.actionSpace(gameId)), trained: false, humanMark: 0, humanUpdates: 0 };
     }
     this.entries.set(k, entry);
     const replayed = this.replayHumanExperience(gameId, levelId, entry);
@@ -151,7 +120,6 @@ export class PolicyRegistry implements PolicyPort {
       agent, checkpointId, trained: this.hasTrainedCheckpoint(gameId, levelId),
       humanMark: payload?.meta?.humanExperienceMark ?? prev?.humanMark ?? 0,
       humanUpdates: payload?.meta?.humanUpdates ?? prev?.humanUpdates ?? 0,
-      humanEpisodesSinceEval: 0,
     });
   }
 
@@ -174,7 +142,6 @@ export class PolicyRegistry implements PolicyPort {
   getLevelStatus(gameId: string, levelId: string): LevelLearningStatusDTO {
     const trained = this.hasTrainedCheckpoint(gameId, levelId);
     const counts = this.memory.experienceCounts(gameId, levelId);
-    const run = this.activity.get(gameId);
     const aiTransitions = this.memory.listTrainingRuns(gameId, levelId, 500).reduce((a, r) => a + r.aiTransitions, 0);
     const agent = this.entries.get(this.key(gameId, levelId))?.agent ?? null;
     const best = this.memory.bestCheckpoint(gameId, levelId);
@@ -185,11 +152,6 @@ export class PolicyRegistry implements PolicyPort {
     };
     let status: TrainingStatus;
     let reason: string;
-    if (run && run.levelId === levelId) {
-      status = run.phase === 'evaluation' ? 'evaluation' : run.resumed || trained ? 'continuing_learning' : 'training';
-      reason = run.phase === 'evaluation' ? 'Evaluating the greedy policy on unseen episode seeds.' : `Training run ${run.runId} in progress.`;
-      return { ...base, status, reason, activeRunId: run.runId };
-    }
     if (this.observing.get(gameId) === levelId) {
       status = trained ? 'continuing_learning' : 'learning';
       reason = `Learning from the player's gameplay (${counts.human} human transitions so far).`;
@@ -235,7 +197,7 @@ export class PolicyRegistry implements PolicyPort {
     const e = this.entries.get(this.key(gameId, levelId));
     if (!e) return { humanMark: 0 };
     e.humanMark = Math.max(e.humanMark, this.memory.maxExperienceId(gameId, levelId, 'human'));
-    if (episodeEnded) e.humanEpisodesSinceEval++;
+    void episodeEnded;
     const enc = this.getEncoder(gameId);
     const payload = createCheckpoint(e.agent, { id: enc.id, version: enc.version }, this.memory.latestCheckpoint(gameId, levelId)?.episode ?? 0, undefined, {
       humanExperienceMark: e.humanMark, humanUpdates: e.humanUpdates,
@@ -244,108 +206,22 @@ export class PolicyRegistry implements PolicyPort {
     return { workingCheckpointId: w.id, humanMark: e.humanMark };
   }
 
-  /**
-   * Evaluate the human-trained policy with the same readiness criteria as AI training (consecutive
-   * passing greedy evaluations on an isolated instance). Saves an evaluated snapshot only when the
-   * policy becomes ready or beats the best snapshot; otherwise only the working checkpoint is kept.
-   */
-  /** When false, human learning never triggers AI evaluation episodes on its own (HUMAN_LEARNING_EVALUATION=off). */
-  autoEvaluateHuman = true;
-
-  async evaluateHumanProgress(gameId: string, levelId: string, criteria: StoppingCriteria, opts: { force?: boolean } = {}): Promise<HumanLearningProgress> {
-    const e = this.entries.get(this.key(gameId, levelId));
-    const hints = this.sessions.get(gameId).adapter.getLearningHints?.() ?? {};
-    const interval = Math.max(1, hints.humanEvaluationInterval ?? 1);
-    if (!e) return { evaluated: false, reason: 'No policy for this level yet.' };
-    if (!opts.force && !this.autoEvaluateHuman) {
-      return { evaluated: false, reason: 'Automatic evaluation is switched off (it would run AI episodes in an isolated game). Your gameplay is stored and learned from.' };
-    }
-    if (!opts.force && e.humanEpisodesSinceEval < interval) {
-      return { evaluated: false, reason: `Evaluating every ${interval} human episode(s); ${e.humanEpisodesSinceEval} so far.` };
-    }
-    const metrics = await this.evaluate(gameId, levelId, hints.humanEvaluationEpisodes ?? 10);
-    if (!metrics) return { evaluated: false, reason: 'This game has no isolated instance to evaluate on; human learning is stored but not evaluated.' };
-    e.humanEpisodesSinceEval = 0;
-    const passed = evaluationPasses(metrics, criteria);
-    const runId = humanEvalRunId(levelId);
-    const previous = this.memory.listEvaluations(gameId, { runId, limit: Math.max(1, criteria.requiredPassingEvaluations - 1) });
-    let consecutive = passed ? 1 : 0;
-    if (passed) for (const p of previous) { if (p.passed) consecutive++; else break; }
-    const ev = this.memory.recordEvaluation({
-      runId, gameId, levelId, afterEpisode: e.humanUpdates, episodes: metrics.episodes, successRate: metrics.successRate, meanReward: metrics.meanReward,
-      rewardStdDev: metrics.rewardStdDev, meanSteps: metrics.meanSteps, meanProgress: metrics.meanProgress, consistency: metrics.consistency, passed,
-    });
-    const ready = consecutive >= criteria.requiredPassingEvaluations;
-    const best = this.memory.bestCheckpoint(gameId, levelId);
-    const bestPayload = best ? this.memory.getCheckpointPayload<PolicyCheckpoint>(best.id) : undefined;
-    const improves = !best || (!best.trained && evaluationScore(metrics) > (bestPayload?.metrics ? evaluationScore(bestPayload.metrics) : -Infinity));
-    let checkpoint: CheckpointDTO | null = null;
-    if (ready && !this.hasTrainedCheckpoint(gameId, levelId)) {
-      checkpoint = this.saveCheckpoint(gameId, levelId, 'human_gameplay', metrics, { trained: true });
-      this.memory.setLevelStatus(gameId, levelId, 'trained_checkpoint_available',
-        `Readiness criteria met from human gameplay (success ${Math.round(metrics.successRate * 100)}%, consistency ${metrics.consistency.toFixed(2)}, ${consecutive} consecutive passing evaluations).`);
-    } else if (improves || (ready && this.hasTrainedCheckpoint(gameId, levelId) && evaluationScore(metrics) > (bestPayload?.metrics ? evaluationScore(bestPayload.metrics) : -Infinity))) {
-      checkpoint = this.saveCheckpoint(gameId, levelId, 'human_gameplay', metrics, { trained: ready });
-    }
-    return {
-      evaluated: true, evaluationId: ev.id, successRate: metrics.successRate, consistency: metrics.consistency, meanReward: metrics.meanReward,
-      passed, consecutivePasses: consecutive, ready, checkpointId: checkpoint?.id,
-      reason: ready ? 'Policy meets the readiness criteria.' : passed ? `Passed ${consecutive}/${criteria.requiredPassingEvaluations} required consecutive evaluations.` : 'Evaluation did not pass the readiness criteria.',
-    };
-  }
-
-  saveCheckpoint(gameId: string, levelId: string, source: CheckpointDTO['source'], metrics?: EvaluationMetrics, opts: { runId?: string; episode?: number; trained?: boolean } = {}): CheckpointDTO | null {
+  /** Save an explicit snapshot of a level's policy (the working checkpoint is kept up to date automatically). */
+  saveCheckpoint(gameId: string, levelId: string, source: CheckpointDTO['source'], opts: { episode?: number } = {}): CheckpointDTO | null {
     const e = this.entries.get(this.key(gameId, levelId));
     if (!e) return null;
     const enc = this.getEncoder(gameId);
     const episode = opts.episode ?? (this.memory.latestCheckpoint(gameId, levelId)?.episode ?? 0);
-    const payload = createCheckpoint(e.agent, { id: enc.id, version: enc.version }, episode, metrics, { humanExperienceMark: e.humanMark, humanUpdates: e.humanUpdates });
+    const payload = createCheckpoint(e.agent, { id: enc.id, version: enc.version }, episode, undefined, { humanExperienceMark: e.humanMark, humanUpdates: e.humanUpdates });
     const ckpt = this.memory.saveCheckpoint({
-      gameId, levelId, runId: opts.runId, episode, states: e.agent.q.size(),
-      successRate: metrics?.successRate ?? 0, meanReward: metrics?.meanReward ?? 0, consistency: metrics?.consistency ?? 0,
-      trained: opts.trained ?? false, source, payload,
+      gameId, levelId, episode, states: e.agent.q.size(), successRate: 0, meanReward: 0, consistency: 0, trained: false, source, payload,
     });
     e.checkpointId = ckpt.id;
     // An evaluated snapshot now holds everything the working checkpoint held.
     this.memory.deleteWorkingCheckpoint(gameId, levelId);
-    this.maybeMarkBest(gameId, levelId, ckpt, metrics);
     return this.memory.getCheckpoint(ckpt.id)!;
   }
 
-  /** Best = trained checkpoints first, then highest evaluation score. */
-  private maybeMarkBest(gameId: string, levelId: string, ckpt: CheckpointDTO, metrics?: EvaluationMetrics): void {
-    if (!metrics) return;
-    const best = this.memory.bestCheckpoint(gameId, levelId);
-    const bestPayload = best ? this.memory.getCheckpointPayload<PolicyCheckpoint>(best.id) : undefined;
-    const bestScore = bestPayload?.metrics ? evaluationScore(bestPayload.metrics) : -Infinity;
-    const better = !best || (ckpt.trained && !best.trained) || ((ckpt.trained || !best.trained) && evaluationScore(metrics) > bestScore);
-    if (better) this.memory.markBestCheckpoint(gameId, levelId, ckpt.id);
-  }
-
-  /** Greedy evaluation on an isolated instance (never the user's live game). The instance is shut down afterwards. */
-  async evaluate(gameId: string, levelId: string, episodes: number): Promise<EvaluationMetrics | null> {
-    const rt = this.sessions.get(gameId);
-    const agent = this.getAgent(gameId, levelId);
-    if (!agent || !rt.adapter.createTrainingInstance || rt.adapter.getCapabilities().isolation === 'none') return null;
-    const caps = rt.adapter.getCapabilities();
-    const instance = rt.adapter.createTrainingInstance({
-      lives: 1, instanceId: newId('eval'), execution: { mode: caps.trainingExecution[0] ?? 'headless' },
-      workDir: this.instancesDir ? join(this.instancesDir, gameId) : undefined,
-    });
-    try {
-      return await evaluatePolicy({
-        env: new AdapterEnvironment(instance, levelId), agent, encoder: rt.encoder, reward: (p, n) => rt.reward.compute(p, n).total, episodes,
-        maxSteps: rt.adapter.getLearningHints?.().maxStepsPerEpisode ?? 500, levelId, progressOf: (o) => o.progress,
-      });
-    } finally {
-      await instance.shutdown().catch(() => undefined);
-    }
-  }
-
-  /** Modes are consulted so dashboards can show what each game is doing. */
-  modeOf(gameId: string) {
-    return this.modes.get(gameId);
-  }
 }
 
 export type { BrainDependencies };
