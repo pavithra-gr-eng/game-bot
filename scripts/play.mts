@@ -112,4 +112,15 @@ for (let i = 0; i < 40 && !chatWin; i++) {
 // Edge may still move its new window while the page loads: pin it a few times.
 if (chatWin) for (const wait of [0, 800, 2000, 4000]) { await sleep(wait); await bridge.pinTopmost(chatWin.hwnd, { x: X, y: Y, w: W, h: H }).catch(() => false); }
 console.log(`Assistant page opened (${url}) and the floating chat is beside the game. Have fun!`);
+
+// Developer page: Mastra Studio (agents, workflows, runs, Knowledge). It can take a while to bundle on first start.
+if (process.env.PLAY_STUDIO !== '0') {
+  const studioUrl = 'http://localhost:4111/';
+  let studioUp = false;
+  for (let i = 0; i < 90 && !(studioUp = await up(`${studioUrl}api/agents`)); i++) await sleep(1000);
+  if (studioUp) {
+    spawn(browser, [`--app=${studioUrl}`, `--user-data-dir=${profile}`, '--window-size=1280,860', '--no-first-run', '--no-default-browser-check'], { detached: true, stdio: 'ignore' }).unref();
+    console.log(`Developer page opened: Mastra Studio (${studioUrl}).`);
+  } else console.log(`Mastra Studio is still starting; open ${studioUrl} when it is ready (log: data/logs/studio.log).`);
+}
 process.exit(0);
