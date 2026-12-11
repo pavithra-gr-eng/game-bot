@@ -402,8 +402,8 @@ export class SuperTuxPerception {
     // at those spots only. While tracking, only Tux's current form; to (re)acquire him, the common forms.
     const power = tr.tux?.action?.split('-')[0];
     const forms = power && power !== 'gameover' ? power : '(?:small|big|fire|ice)';
-    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|walk|run|jump|fall)-(left|right)$`).test(a.name), camera.scale, { maxFrames: tr.tux ? 40 : 2 });
-    const fineT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|scratch|walk|run|jump|fall|skid|duck)-(left|right)$`).test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 40 });
+    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|walk|run|jump|fall)-(left|right)$`).test(a.name), camera.scale, { maxFrames: tr.tux ? 40 : 2, key: forms });
+    const fineT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|scratch|walk|run|jump|fall|skid|duck)-(left|right)$`).test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 40, key: forms });
     const region = tr.tux
       ? (() => { const p = toScreen(tr.tux!.x, tr.tux!.y); return { x0: p.x - 140, y0: p.y - 140, x1: p.x + 140, y1: p.y + 140 }; })()
       : { x0: 0, y0: 0, x1: scr.width, y1: scr.height };

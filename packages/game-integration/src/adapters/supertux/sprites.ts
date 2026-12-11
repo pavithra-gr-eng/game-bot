@@ -93,8 +93,8 @@ export class SpriteLibrary {
    * Templates for the given actions of a sprite at a scale (evenly spaced frames, first and last included).
    * Each template id is "<action>#<frame>" and carries its hitbox via `hitboxOf`.
    */
-  templatesFor(spriteRel: string, actions: (a: SpriteAction) => boolean, scale: number, opts: { maxFrames?: number; stride?: number } = {}): Array<Template & { action: SpriteAction }> {
-    const key = `${spriteRel}|${scale}|${opts.maxFrames ?? 2}|${opts.stride ?? 2}|${actions.toString()}`;
+  templatesFor(spriteRel: string, actions: (a: SpriteAction) => boolean, scale: number, opts: { maxFrames?: number; stride?: number; /** Distinguishes predicates whose source text is the same but whose captured values differ. */ key?: string } = {}): Array<Template & { action: SpriteAction }> {
+    const key = `${spriteRel}|${scale}|${opts.maxFrames ?? 2}|${opts.stride ?? 2}|${opts.key ?? ''}|${actions.toString()}`;
     if (!this.templates.has(key)) {
       const out: Array<Template & { action: SpriteAction }> = [];
       for (const a of this.sprite(spriteRel).filter(actions)) {
