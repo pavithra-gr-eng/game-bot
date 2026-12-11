@@ -19,6 +19,7 @@ export function Chat({ gameId, autoHints, onAutoHintsChange, title = 'Chat' }: {
   const [sending, setSending] = useState(false);
   const [hinting, setHinting] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [autoEveryMs, setAutoEveryMs] = useState(5000);
   const logRef = useRef<HTMLDivElement>(null);
   const lastId = useRef(0);
   const countRef = useRef(-1);
@@ -74,11 +75,11 @@ export function Chat({ gameId, autoHints, onAutoHintsChange, title = 'Chat' }: {
     }
   };
 
-  const toggleAuto = async () => {
+  const setAuto = async (enabled: boolean, everyMs = autoEveryMs) => {
     setAutoBusy(true);
     try {
-      await api(`/api/games/${gameId}/auto-hints`, { body: { enabled: !autoHints } });
-      setNotes(!autoHints ? "Auto hints on! 💡" : 'Auto hints off.');
+      await api(`/api/games/${gameId}/auto-hints`, { body: enabled ? { enabled, intervalMs: everyMs } : { enabled } });
+      setNotes(enabled ? `Auto hints on, every ${everyMs / 1000} s! 💡` : 'Auto hints off.');
       onAutoHintsChange();
     } catch (e) {
       setNotes((e as Error).message);
@@ -86,6 +87,9 @@ export function Chat({ gameId, autoHints, onAutoHintsChange, title = 'Chat' }: {
       setAutoBusy(false);
     }
   };
+
+  const toggleAuto = () => setAuto(!autoHints);
+  const changeEvery = (ms: number) => { setAutoEveryMs(ms); if (autoHints) void setAuto(true, ms); };
 
   return (
     <Panel title={title} className="chat">
@@ -104,6 +108,10 @@ export function Chat({ gameId, autoHints, onAutoHintsChange, title = 'Chat' }: {
         <button className={autoHints ? 'on' : ''} onClick={() => void toggleAuto()} disabled={autoBusy} aria-pressed={autoHints}>
           {autoHints ? '⏸ Auto hints: ON' : '▶ Auto hints'}
         </button>
+        <select value={autoEveryMs} onChange={(e) => changeEvery(Number(e.target.value))} disabled={autoBusy} aria-label="Automatic hint interval" title="How often automatic hints come">
+          <option value={1000}>1 s</option>
+          <option value={5000}>5 s</option>
+        </select>
       </div>
       <form className="chat-input" onSubmit={(e) => { e.preventDefault(); void send(); }}>
         <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ask a question…" aria-label="Question" />

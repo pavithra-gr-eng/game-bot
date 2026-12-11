@@ -31,7 +31,8 @@ export class AutoHints {
 
   enable(gameId: string, intervalMs = AUTO_HINT_INTERVAL_MS) {
     this.disable(gameId);
-    const ms = Math.max(2000, Math.min(60_000, intervalMs));
+    // 1 s and 5 s are the player's choices; one hint is in flight at a time, so a slow hint never piles up.
+    const ms = Math.max(1000, Math.min(60_000, intervalMs));
     const st: AutoHintState = {
       timer: setInterval(() => void this.run(gameId), ms), intervalMs: ms, inflight: false,
       sessionId: `auto-${gameId}-${Date.now().toString(36)}`, enabledAt: new Date().toISOString(), sent: 0, skipped: 0,

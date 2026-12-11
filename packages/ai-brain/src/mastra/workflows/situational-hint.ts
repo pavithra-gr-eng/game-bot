@@ -135,6 +135,10 @@ const draftStep = createStep({
           : undefined;
     if (fallback && !/^(hey|heads up|careful|watch|ooh|nearly|woohoo)/i.test(fallback.text) && /enemy|hazard|gap/.test(fallback.subject ?? '')) fallback = { ...fallback, text: `${openerFor(fallback.subject)} ${fallback.text}` };
     if (!d.llm.enabled) return { ...i, llm: { consulted: false, used: false, reason: `LLM unavailable: ${d.llm.reason}` }, draft: fallback };
+    // Automatic hints keep the player's chosen pace (1 s or 5 s): the buddy line composed from the current observation
+    // is already specific and friendly, and an LLM rewrite (~2 s) would make hints lag behind the game. Get Hint
+    // (manual) still goes through the Hint Agent.
+    if (i.kind === 'continuous' && fallback) return { ...i, llm: { consulted: false, used: false, reason: 'Automatic hint: written from the current observation directly, to keep the selected pace.' }, draft: fallback };
     const recent = d.memory.listHints(i.gameId, 3).map((h) => h.text);
     const ahead = i.nearby.filter((n) => n.direction !== 'behind' && n.dx <= 12).slice(0, 5)
       .map((n) => `${n.name} (${n.kind}) ${n.direction === 'here' ? 'right here' : `${Math.max(1, Math.round(n.dx))} tiles ahead`}${n.dy < -1 ? ', above' : n.dy > 1 ? ', below' : ''}${n.howToHandle ? ` - ${n.howToHandle}` : ''}`);

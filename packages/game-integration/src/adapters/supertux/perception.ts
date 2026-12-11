@@ -36,12 +36,31 @@ export interface PerceivedScene {
 }
 
 const SCALES = [1, 1.25, 1.5, 2];
+/**
+ * Render scales to try for a screenshot. SuperTux stretches its view to fill resizable/maximized windows by a
+ * non-integer factor that depends on the window size (e.g. 1920x1009 -> 1009/720 = 1.4014), so candidates are
+ * derived from the screenshot size first (common virtual heights/widths), then the fixed list.
+ */
+export function candidateScales(width: number, height: number): number[] {
+  const derived = [height / 720, width / 1280, height / 800, width / 1366, height / 768, width / 1920, height / 1080, width / 1024, height / 600];
+  const out: number[] = [];
+  for (const s of [...derived, ...SCALES]) {
+    if (!(s >= 1 && s <= 3)) continue;
+    if (out.some((o) => Math.abs(o - s) < 0.01)) continue;
+    out.push(Number(s.toFixed(4)));
+  }
+  return out;
+}
 const MIN_INLIERS = 0.6;
 /**
  * Tux is matched by luminance correlation (tint-invariant; SuperTux 0.7 draws Tux tinted). Scores are
  * (1 - NCC) x 100: on real frames the true Tux scores ~3 (NCC 0.97) and the best non-Tux patch ~32 (NCC 0.68).
  */
 const TUX_MAX_SCORE = 14;
+/** How long Tux keeps his last position when a frame does not match him (idle poses, brief occlusion). */
+const TUX_COAST_MS = 3000;
+/** Minimum time between full-screen Tux re-searches while tracking (slow on large/maximized windows). */
+const TUX_RESCAN_MS = 2000;
 /**
  * Coarse camera-search settings. A sample matches if a pixel within ±tol matches; tol must stay below the grid
  * step's half-width plus one or the true (1-2 px wide) peak is lost, and on flat repeating terrain a large tol
@@ -56,7 +75,9 @@ const COIN_MAX_SCORE = 45;
 
 interface TrackState {
   camera?: CameraState;
-  tux?: { x: number; y: number; action?: string };
+  tux?: { x: number; y: number; action?: string; big?: boolean; score?: number; seenAt?: number };
+  /** Last full-screen Tux re-search (it is slow on large windows, so it is rate-limited while tracking). */
+  tuxRescanAt?: number;
   enemies: Map<string, { x: number; y: number }>;
   /** Tux-like matches that stay fixed in the world while the camera moves (pictures of Tux on signs). */
   decoys: Array<{ x: number; y: number }>;
@@ -183,7 +204,9 @@ export class SuperTuxPerception {
     for (let i = lo; i < end; i += step) {
       const wy = ls.s[i * 5 + 1];
       if (wy < cy || wy >= cy + viewH) continue;
-      const sx = Math.floor((ls.s[i * 5] - cx) * scale), sy = Math.floor((wy - cy) * scale);
+      // Centre of the world pixel mapped to the screen: same as before at 1:1 (integer cameras) and correct when
+      // SuperTux stretches the view by a non-integer factor (floor() then lands on a neighbouring, blended pixel).
+      const sx = Math.round((ls.s[i * 5] + 0.5 - cx) * scale - 0.5), sy = Math.round((wy + 0.5 - cy) * scale - 0.5);
       if (sx < 0 || sy < 0 || sx >= scr.width || sy >= scr.height) continue;
       n++;
       // Coarse search: a sample matches if any pixel within ±tol does (widens the very narrow true peak).
@@ -212,11 +235,18 @@ export class SuperTuxPerception {
       if (local && local.inliers >= Math.max(0.8, prior.inliers - 0.1)) return local;
       // Large objects (signs, enemies) can occlude many tile samples and lower the true match; keep the
       // temporally consistent local match unless a global one is clearly better.
-      const global = this.registerIn(scr, levelId, [prior.scale], { x: prior.x, y: prior.y, rx: 1500, ry: 400 }) ?? this.registerIn(scr, levelId, [prior.scale]);
+      let global = this.registerIn(scr, levelId, [prior.scale], { x: prior.x, y: prior.y, rx: 1500, ry: 400 });
+      // A weak match near the prior is often aliasing on repeating terrain (e.g. a cold start at the spawn while the
+      // player is far into the level): search the whole level too and keep the stronger match.
+      if (!global || global.inliers < 0.8) {
+        const full = this.registerIn(scr, levelId, [prior.scale]);
+        if (full && (!global || full.inliers > global.inliers)) global = full;
+      }
       if (local && (!global || global.inliers < local.inliers + 0.08)) return local;
       return global ?? local;
     }
-    return this.registerIn(scr, levelId, this.knownScale ? [this.knownScale] : SCALES) ?? (this.knownScale ? this.registerIn(scr, levelId, SCALES) : undefined);
+    const known = this.scaleFor(scr);
+    return this.registerIn(scr, levelId, known ? [known] : candidateScales(scr.width, scr.height)) ?? (known ? this.registerIn(scr, levelId, candidateScales(scr.width, scr.height).filter((s) => s !== known)) : undefined);
   }
 
   /**
@@ -232,7 +262,8 @@ export class SuperTuxPerception {
     if (deepLevelId) consider(deepLevelId, this.register(scr, deepLevelId));
     if (best && best.camera.inliers >= 0.85) return best;
     // Most likely scale first (the one found before, else 1:1), and stop at the first strong match.
-    const scales = this.knownScale ? [this.knownScale] : SCALES;
+    const known = this.scaleFor(scr);
+    const scales = known ? [known] : candidateScales(scr.width, scr.height);
     for (const scale of scales) {
       for (const levelId of levelIds) {
         if (levelId === deepLevelId) continue;
@@ -250,6 +281,11 @@ export class SuperTuxPerception {
 
   /** Render scale found by the last successful full registration (window size rarely changes). */
   private knownScale?: number;
+  /** Screenshot size the known scale was found at (a resized window changes the render scale). */
+  private knownScaleSize = '';
+  private scaleFor(scr: Screen): number | undefined {
+    return this.knownScale && this.knownScaleSize === `${scr.width}x${scr.height}` ? this.knownScale : undefined;
+  }
 
   private registerIn(scr: Screen, levelId: string, scales: number[], around?: { x: number; y: number; rx: number; ry: number }, search: { step: number; tol: number; samples: number; keep: number } = COARSE_WIDE): CameraState | undefined {
     const model = this.data.model(levelId);
@@ -306,7 +342,7 @@ export class SuperTuxPerception {
     }
     if (best && best.inliers >= MIN_INLIERS) {
       // Only a clear match fixes the render scale; weak matches at other scales are often aliasing.
-      if (best.inliers >= 0.8) this.knownScale = best.scale;
+      if (best.inliers >= 0.8) { this.knownScale = best.scale; this.knownScaleSize = `${scr.width}x${scr.height}`; }
       return best;
     }
     return undefined;
@@ -352,7 +388,7 @@ export class SuperTuxPerception {
     const t0 = Date.now();
     // Without tracking, start the search around the level's spawn (where play begins); register() still falls back
     // to a wider search when the view is elsewhere, and keeps the local match unless a distant one is clearly better.
-    const coldPrior: CameraState = { x: Math.max(0, model.spawn.x - scr.width / 2), y: Math.max(0, model.spawn.y - scr.height / 2), scale: this.knownScale ?? 1, inliers: 0.9 };
+    const coldPrior: CameraState = { x: Math.max(0, model.spawn.x - scr.width / 2), y: Math.max(0, model.spawn.y - scr.height / 2), scale: this.scaleFor(scr) ?? candidateScales(scr.width, scr.height)[0] ?? 1, inliers: 0.9 };
     const camera = this.register(scr, levelId, tr.camera ?? coldPrior);
     const t1 = Date.now();
     const scene: PerceivedScene = { recognised: !!camera, camera, enemies: [], coinsSeen: [], coinsMissing: [], timings: { registerMs: t1 - t0, tuxMs: 0, enemiesMs: 0, coinsMs: 0 } };
@@ -366,7 +402,7 @@ export class SuperTuxPerception {
     // at those spots only. While tracking, only Tux's current form; to (re)acquire him, the common forms.
     const power = tr.tux?.action?.split('-')[0];
     const forms = power && power !== 'gameover' ? power : '(?:small|big|fire|ice)';
-    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|walk|jump)-(left|right)$`).test(a.name), camera.scale, { maxFrames: 1 });
+    const coarseT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|walk|jump)-(left|right)$`).test(a.name), camera.scale, { maxFrames: tr.tux ? 40 : 2 });
     const fineT = this.sprites.templatesFor(TUX_SPRITE, (a) => new RegExp(`^${forms}-(stand|idle|scratch|walk|run|jump|fall|skid|duck)-(left|right)$`).test(a.name) || a.name === 'gameover', camera.scale, { maxFrames: 40 });
     const region = tr.tux
       ? (() => { const p = toScreen(tr.tux!.x, tr.tux!.y); return { x0: p.x - 140, y0: p.y - 140, x1: p.x + 140, y1: p.y + 140 }; })()
@@ -411,7 +447,10 @@ export class SuperTuxPerception {
       return distinct.filter((c) => !tr!.decoys.some((d) => Math.abs(d.x - c.wx) < 8 && Math.abs(d.y - c.wy) < 8) && !this.onDecal(scr, model, camera!, c.sx, c.sy, c.t, Infinity));
     };
     let cands = collect(region);
-    if (!cands.length && tr.tux) cands = collect({ x0: 0, y0: 0, x1: scr.width, y1: scr.height });
+    if (!cands.length && tr.tux && Date.now() - (tr.tuxRescanAt ?? 0) >= TUX_RESCAN_MS) {
+      tr.tuxRescanAt = Date.now();
+      cands = collect({ x0: 0, y0: 0, x1: scr.width, y1: scr.height });
+    }
     // Prefer continuity with the tracked position; otherwise the best score.
     const prevTux = tr.tux;
     const cost = (c: Cand) => c.score + (prevTux ? Math.hypot(c.wx - prevTux.x, c.wy - prevTux.y) / 12 : 0);
@@ -434,7 +473,11 @@ export class SuperTuxPerception {
     if (tr.staticSeen.size > 500) tr.staticSeen.clear();
     if (pick) {
       scene.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score };
-      tr.tux = { x: pick.wx, y: pick.wy, action: pick.action };
+      tr.tux = { x: pick.wx, y: pick.wy, action: pick.action, big: !pick.action.startsWith('small'), score: pick.score, seenAt: Date.now() };
+    } else if (tr.tux?.seenAt && Date.now() - tr.tux.seenAt <= TUX_COAST_MS) {
+      // Not matched this frame (idle animation pose, an enemy or effect in front of him) but seen moments ago while
+      // the camera is still locked: keep his last position rather than reporting "no level on screen".
+      scene.tux = { x: tr.tux.x, y: tr.tux.y, action: tr.tux.action ?? 'small-stand-right', big: !!tr.tux.big, score: tr.tux.score ?? TUX_MAX_SCORE };
     } else tr.tux = undefined;
     const t2 = Date.now();
     scene.timings.tuxMs = t2 - t1;
