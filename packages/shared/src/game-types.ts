@@ -73,6 +73,8 @@ export interface GameEntity {
   /** Free-form behaviour description reported by the adapter, e.g. "patrols left-right". */
   behaviour?: string;
   active?: boolean;
+  /** Enemy can be defeated by jumping on it (false: jump over or avoid it). */
+  stompable?: boolean;
 }
 
 export interface PlayerState {
@@ -135,6 +137,12 @@ export interface GameObservation {
   levelId?: string;
   player?: PlayerState;
   entities: GameEntity[];
+  /**
+   * Ground profile ahead of the player (in facing direction ignored: always towards the level goal): for each
+   * probed column, the height of the nearest standable surface relative to the player's feet in tiles (positive =
+   * higher), or null for no ground (a pit).
+   */
+  terrain?: Array<number | null>;
   score?: number;
   coins?: number;
   /** Progress through the level in [0,1], when known. */

@@ -6,7 +6,7 @@ import { windowsBridge, WindowsBridge, type NativeWindow, type RgbImage } from '
 import { downscaleRgb, encodePngRgb } from '../../perception/png';
 import { actionForControls, controlDefinitions, readKeymap, type SuperTuxControl } from './controls';
 import type { SuperTuxInstall } from './install';
-import { BADGUYS, terrainObstacles, TILE } from './level';
+import { BADGUYS, terrainObstacles, terrainProfile, TILE, UNSTOMPABLE } from './level';
 import { buildManifest, SUPERTUX_GAME_ID, SuperTuxData } from './manifest';
 import type { PerceivedScene } from './perception';
 import { PerceptionHost } from './perception-host';
@@ -96,7 +96,8 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
   }
 
   getLearningHints(): LearningHints {
-    return { unit: 1, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_OBSERVE_MS };
+    // Walking tops out at ~7.2 tiles/s, running at 10 tiles/s.
+    return { unit: 1, runSpeed: 8.5, maxStepsPerEpisode: 1500, decisionIntervalMs: SUPERTUX_OBSERVE_MS };
   }
 
   // ── Lifecycle (attach only) ─────────────────────────────────────────────
@@ -198,13 +199,14 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
       entities.push(rest);
     }
     for (const en of scene.enemies) {
-      entities.push({ id: en.id, kind: BADGUYS[en.type]?.kind ?? 'enemy', type: en.type, position: { x: en.x / TILE, y: en.y / TILE }, behaviour: BADGUYS[en.type]?.behaviour, active: true });
+      entities.push({ id: en.id, kind: BADGUYS[en.type]?.kind ?? 'enemy', type: en.type, position: { x: en.x / TILE, y: en.y / TILE }, behaviour: BADGUYS[en.type]?.behaviour, active: true, stompable: !UNSTOMPABLE.has(en.type) });
     }
     if (scene.tux) entities.push(...terrainObstacles(model, { x: scene.tux.x, y: scene.tux.y, w: 32, h: scene.tux.big ? 62 : 32 }));
     // Keys held around this frame belong to the transition that ends here.
     const k = await this.sampleKeys();
     if (k.focused) this.keysSinceRead = new Map([...(this.keysSinceRead ?? []), ...k.held]);
     const obs = this.live.update(this.gameId, this.levelContext, this.tick, scene, model.goalX ?? (model.widthTiles - 3) * TILE, model.heightTiles * TILE, entities);
+    if (scene.tux && obs.screen === 'playing') obs.terrain = terrainProfile(model, { x: scene.tux.x, y: scene.tux.y, w: 32, h: scene.tux.big ? 62 : 32 });
     this.lastObservation = obs;
     for (const e of obs.events) this.emit({ kind: 'game', event: e });
     return obs;
@@ -330,7 +332,8 @@ export class SuperTuxAdapter extends BaseAdapterSupport implements GameAdapter {
 /** Derives live-game events from successive perceived scenes (no game internals are available). */
 class LiveEventTracker {
   collected = new Set<string>();
-  private prevTux?: { x: number; y: number };
+  private velocity = { x: 0, y: 0 };
+  private prevTux?: { x: number; y: number; at: number };
   private dead = false;
 
   update(gameId: string, levelId: string, tick: number, scene: PerceivedScene, goalX: number, bottom: number, entities: GameEntity[]): GameObservation {
@@ -359,14 +362,17 @@ class LiveEventTracker {
       if (died) { this.dead = true; events.push({ type: 'player_died', tick, cause: tux.y > bottom - TILE ? 'fell into a pit' : 'unknown', entityKind: tux.y > bottom - TILE ? 'gap' : undefined }); }
       if (complete) events.push({ type: 'level_complete', tick });
       if (this.prevTux && tux.x > this.prevTux.x + 1) events.push({ type: 'progress', tick, value: (tux.x - this.prevTux.x) / TILE });
-      this.prevTux = { x: tux.x, y: tux.y };
+      // Velocity (tiles/s) estimated from Tux's movement since the previous frame (perception cannot measure it).
+      const dt = this.prevTux ? (Date.now() - this.prevTux.at) / 1000 : 0;
+      this.velocity = this.prevTux && dt > 0.05 && dt < 3 ? { x: (tux.x - this.prevTux.x) / TILE / dt, y: (tux.y - this.prevTux.y) / TILE / dt } : { x: 0, y: 0 };
+      this.prevTux = { x: tux.x, y: tux.y, at: Date.now() };
     }
     const playing = !!tux && !died && !complete && !this.dead;
     return {
       gameId, tick, levelId,
       screen: died || (this.dead && !playing) ? 'game_over' : complete ? 'level_complete' : tux ? 'playing' : 'unknown',
       player: tux ? {
-        position: { x: tux.x / TILE, y: tux.y / TILE }, velocity: { x: 0, y: 0 }, onGround: !/jump|fall/.test(tux.action), facing: /left/.test(tux.action) ? 'left' : 'right',
+        position: { x: tux.x / TILE, y: tux.y / TILE }, velocity: this.velocity, onGround: !/jump|fall/.test(tux.action), facing: /left/.test(tux.action) ? 'left' : 'right',
         powered: tux.big, alive: !died,
       } : undefined,
       entities,

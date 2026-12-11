@@ -145,6 +145,8 @@ export type AdapterEvent =
 export interface LearningHints {
   /** Size of one tile in game units (for state discretisation). */
   unit?: number;
+  /** Player speed (units per second) from which the player counts as running (adds a speed feature to the RL state). */
+  runSpeed?: number;
   /** Reward overrides keyed by RewardConfig field names. */
   rewards?: Record<string, number>;
   maxStepsPerEpisode?: number;

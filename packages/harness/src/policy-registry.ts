@@ -58,7 +58,10 @@ export class PolicyRegistry implements PolicyPort {
     if (existing) return existing.agent;
     const snapshot = this.memory.bestCheckpoint(gameId, levelId) ?? this.memory.latestCheckpoint(gameId, levelId);
     const working = this.memory.workingCheckpoint(gameId, levelId);
-    const useWorking = working && (!snapshot || (working.updatedAt ?? working.createdAt) > snapshot.createdAt);
+    // An AI-trained snapshot made after the working checkpoint was started supersedes it: it already contains the
+    // human learning up to its high-water mark, and newer human experience is replayed on top below.
+    const aiSupersedes = !!snapshot && !!working && snapshot.source !== 'human_gameplay' && snapshot.createdAt > working.createdAt;
+    const useWorking = working && !aiSupersedes && (!snapshot || (working.updatedAt ?? working.createdAt) > snapshot.createdAt);
     const ckpt = useWorking ? working : snapshot;
     let entry: Entry | undefined;
     if (ckpt) {

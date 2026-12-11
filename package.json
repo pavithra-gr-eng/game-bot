@@ -16,7 +16,8 @@
     "build:web": "npm run build -w @gaa/web",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "train:levels": "tsx scripts/supertux/train-levels.mts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

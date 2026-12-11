@@ -18,14 +18,20 @@ export interface ObservationEncoderOptions {
   farTiles?: number;
   /** Vertical tolerance (tiles) to consider an entity at the player's height. */
   sameLevelTiles?: number;
+  /**
+   * Player speed (tiles per second) from which the player counts as running. When set, a `speed` feature
+   * (stop / walk / run) is added: long jumps need a run-up.
+   */
+  runSpeed?: number;
 }
 
 type Bucket = 'none' | 'near' | 'mid' | 'far';
 
 export class ObservationStateEncoder implements StateEncoder<GameObservation> {
   readonly id = 'observation-features';
-  readonly version = 1;
-  private readonly o: Required<ObservationEncoderOptions>;
+  /** v2: what the threat ahead is (stompable or not), gap width, wall height and player speed. */
+  readonly version = 2;
+  private readonly o: Required<Omit<ObservationEncoderOptions, 'runSpeed'>> & { runSpeed?: number };
 
   constructor(options: ObservationEncoderOptions = {}) {
     this.o = {
@@ -34,6 +40,7 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
       midTiles: options.midTiles ?? 3,
       farTiles: options.farTiles ?? 5,
       sameLevelTiles: options.sameLevelTiles ?? 1.5,
+      runSpeed: options.runSpeed,
     };
   }
 
@@ -49,16 +56,26 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
     features.ground = p.onGround ? 1 : 0;
     features.vy = p.onGround ? 'still' : p.velocity.y < 0 ? 'rise' : 'fall';
     features.powered = p.powered ? 1 : 0;
+    if (this.o.runSpeed) {
+      const v = Math.abs(p.velocity.x) / u;
+      features.speed = v < 1 ? 'stop' : v < this.o.runSpeed ? 'walk' : 'run';
+    }
 
-    const ahead = (kinds: EntityKind[], dir: 1 | -1 = 1) =>
-      nearestHorizontal(obs.entities, kinds, p.position.x, dir, u, (e) => this.sameLevel(e, p.position.y));
+    const aheadOf = (kinds: EntityKind[], dir: 1 | -1 = 1) =>
+      nearestEntity(obs.entities, kinds, p.position.x, dir, u, (e) => this.sameLevel(e, p.position.y));
+    const ahead = (kinds: EntityKind[], dir: 1 | -1 = 1) => aheadOf(kinds, dir)?.dist ?? null;
 
-    features.threatAhead = this.bucket(ahead(['enemy', 'hazard']));
+    const threat = aheadOf(['enemy', 'hazard']);
+    features.threatAhead = this.bucket(threat?.dist ?? null);
+    // Can it be stomped? (hazards and enemies marked stompable=false must be jumped over or avoided)
+    if (features.threatAhead !== 'none') features.threatStompable = threat!.entity.kind === 'enemy' && threat!.entity.stompable !== false ? 1 : 0;
     features.threatBehind = this.bucket(ahead(['enemy', 'hazard'], -1), true);
-    features.gapAhead = this.bucket(
-      nearestHorizontal(obs.entities, ['gap'], p.position.x, 1, u, () => true),
-    );
-    features.obstacleAhead = this.bucket(ahead(['obstacle', 'block']));
+    const gap = nearestEntity(obs.entities, ['gap'], p.position.x, 1, u, () => true);
+    features.gapAhead = this.bucket(gap?.dist ?? null);
+    if (features.gapAhead !== 'none') features.gapWide = (gap!.entity.size?.w ?? 1) / u > 2 ? 1 : 0;
+    const obstacle = aheadOf(['obstacle', 'block']);
+    features.obstacleAhead = this.bucket(obstacle?.dist ?? null);
+    if (features.obstacleAhead !== 'none') features.obstacleTall = (obstacle!.entity.size?.h ?? 1) / u >= 3 ? 1 : 0;
     // Enemies standing on top / below matter for stomping and avoidance.
     features.enemyBelow = obs.entities.some(
       (e) =>
@@ -72,6 +89,8 @@ export class ObservationStateEncoder implements StateEncoder<GameObservation> {
       : 0;
     const collectible = nearestHorizontal(obs.entities, ['collectible', 'powerup'], p.position.x, 1, u, () => true);
     features.itemAhead = collectible !== null && collectible <= this.o.midTiles ? 1 : 0;
+    // Ground shape ahead, when the adapter reports it: pit / down / flat / step / high / wall per probed column.
+    obs.terrain?.forEach((h, i) => { features[`t${i + 1}`] = terrainBucket(h); });
     return this.finish(features);
   }
 
@@ -103,7 +122,18 @@ function nearestHorizontal(
   unit: number,
   filter: (e: GameEntity) => boolean,
 ): number | null {
-  let best: number | null = null;
+  return nearestEntity(entities, kinds, px, dir, unit, filter)?.dist ?? null;
+}
+
+function nearestEntity(
+  entities: GameEntity[],
+  kinds: EntityKind[],
+  px: number,
+  dir: 1 | -1,
+  unit: number,
+  filter: (e: GameEntity) => boolean,
+): { dist: number; entity: GameEntity } | null {
+  let best: { dist: number; entity: GameEntity } | null = null;
   for (const e of entities) {
     if (!kinds.includes(e.kind) || e.active === false || !filter(e)) continue;
     const width = e.size?.w ?? 0;
@@ -112,12 +142,21 @@ function nearestHorizontal(
     const d = ((edge - px) * dir) / unit;
     if (d < -0.5) continue;
     const dist = Math.max(0, d);
-    if (best === null || dist < best) best = dist;
+    if (best === null || dist < best.dist) best = { dist, entity: e };
   }
   return best;
 }
 
-const BUCKET_VALUE: Record<string, number> = { none: 0, far: 0.33, mid: 0.66, near: 1, still: 0, rise: 1, fall: -1 };
+function terrainBucket(h: number | null): string {
+  if (h === null) return 'pit';
+  if (h <= -1) return 'down';
+  if (h === 0) return 'flat';
+  if (h === 1) return 'step';
+  if (h <= 4) return 'high';
+  return 'wall';
+}
+
+const BUCKET_VALUE: Record<string, number> = { none: 0, far: 0.33, mid: 0.66, near: 1, still: 0, rise: 1, fall: -1, stop: 0, walk: 0.5, run: 1, pit: -1, down: -0.5, flat: 0, step: 0.33, high: 0.66, wall: 1 };
 
 /** Numeric vector for function approximators (DQN). Stable ordering by feature name. */
 export function toVector(features: Record<string, string | number | boolean>): number[] {
@@ -142,8 +181,10 @@ export function describeStateFeatures(features: Record<string, string | number |
   if (features.threatAhead && features.threatAhead !== 'none') facts.push(`Enemy or hazard ahead (${features.threatAhead})`);
   if (features.threatBehind === 'near') facts.push('Enemy or hazard close behind');
   if (on('enemyBelow')) facts.push('Enemy directly below');
-  if (features.gapAhead && features.gapAhead !== 'none') facts.push(`Gap ahead (${features.gapAhead})`);
-  if (features.obstacleAhead && features.obstacleAhead !== 'none') facts.push(`Obstacle ahead (${features.obstacleAhead})`);
+  if (features.threatAhead && features.threatAhead !== 'none' && features.threatStompable !== undefined) facts.push(String(features.threatStompable) === '1' ? 'The threat ahead can be stomped' : 'The threat ahead cannot be stomped: jump over or avoid it');
+  if (features.gapAhead && features.gapAhead !== 'none') facts.push(`${String(features.gapWide) === '1' ? 'Wide gap' : 'Gap'} ahead (${features.gapAhead})`);
+  if (features.obstacleAhead && features.obstacleAhead !== 'none') facts.push(`${String(features.obstacleTall) === '1' ? 'Tall wall' : 'Obstacle'} ahead (${features.obstacleAhead})`);
+  if (features.speed === 'run') facts.push('Running');
   if (on('itemAhead')) facts.push('Collectible nearby');
   facts.push(on('ground') ? 'On the ground' : `In the air (${features.vy})`);
   if (on('powered')) facts.push('Powered up');

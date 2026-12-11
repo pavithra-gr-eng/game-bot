@@ -38,6 +38,9 @@ export const BADGUYS: Record<string, { kind: EntityKind; behaviour: string }> = 
   yeti: { kind: 'enemy', behaviour: 'boss' },
 };
 
+/** Badguys that cannot be stomped: touching them from any side hurts Tux (jump over or avoid them). */
+export const UNSTOMPABLE = new Set(['spiky', 'sspiky', 'igel', 'kugelblitz', 'stalactite', 'iceflame', 'flame', 'ghostflame', 'yeti', 'fish']);
+
 /** Object names of tiles converted to objects by the game (from the tileset's object-name). */
 const TILE_OBJECTS: Record<string, { kind: EntityKind; type: string; solid?: boolean }> = {
   coin: { kind: 'collectible', type: 'coin' },
@@ -157,6 +160,7 @@ export function parseLevel(src: string, tileset: Tileset, file = ''): LevelModel
   const decals: LevelModel['decals'] = [];
   let spawn = { x: 2 * TILE, y: (heightTiles - 4) * TILE };
   let goalX: number | undefined;
+  let spawnFound: '' | 'first' | 'main' = '';
   let seq = 0;
   let bg = 0;
   for (const o of sector.items) {
@@ -165,7 +169,8 @@ export function parseLevel(src: string, tileset: Tileset, file = ''): LevelModel
     if (!h) continue;
     const x = numProp(o, 'x', NaN);
     const y = numProp(o, 'y', NaN);
-    if (h === 'spawnpoint' && (prop(o, 'name') === 'main' || !entities.some((e) => e.type === 'spawn'))) spawn = { x: numProp(o, 'x'), y: numProp(o, 'y') };
+    // The level starts at the spawnpoint named 'main' (others are respawn targets for doors); without one, the first.
+    if (h === 'spawnpoint' && (prop(o, 'name') === 'main' || !spawnFound)) { spawn = { x: numProp(o, 'x'), y: numProp(o, 'y') }; spawnFound = prop(o, 'name') === 'main' ? 'main' : spawnFound || 'first'; }
     if (Number.isNaN(x) || Number.isNaN(y)) continue;
     const at = { x: x / TILE, y: y / TILE };
     if (h === 'decal') {
@@ -258,6 +263,34 @@ export function terrainObstacles(level: LevelModel, p: { x: number; y: number; w
     }
   }
   return out;
+}
+
+/** Columns ahead of the player probed by terrainProfile (tiles from the player's front edge). */
+export const TERRAIN_COLUMNS = [1, 2, 3, 5];
+
+/**
+ * Ground profile ahead (towards the goal) from the level's collision grid: for each probed column, the height of the
+ * standable surface nearest to the player's feet, relative to the feet in tiles (positive = higher, e.g. a step or a
+ * platform to jump onto), or null when there is no ground within reach below (a pit).
+ */
+export function terrainProfile(level: LevelModel, p: { x: number; y: number; w: number; h: number }, columns = TERRAIN_COLUMNS): Array<number | null> {
+  const feetRow = Math.floor((p.y + p.h + 1) / TILE);
+  const at = (tx: number, ty: number) => (tx < 0 || ty < 0 || tx >= level.widthTiles || ty >= level.heightTiles ? 0 : level.attrs[ty * level.widthTiles + tx]);
+  const standable = (tx: number, ty: number) => {
+    const a = at(tx, ty);
+    return (a & (TileFlag.SOLID | TileFlag.UNISOLID)) !== 0 && !(a & (TileFlag.HURTS | TileFlag.FIRE)) && !(at(tx, ty - 1) & TileFlag.SOLID);
+  };
+  const front = Math.floor((p.x + p.w) / TILE);
+  return columns.map((c) => {
+    const tx = front + c - 1;
+    let best: number | null = null;
+    for (let ty = feetRow - 6; ty <= Math.min(level.heightTiles - 1, feetRow + 8); ty++) {
+      if (!standable(tx, ty)) continue;
+      const rel = feetRow - ty;
+      if (best === null || Math.abs(rel) < Math.abs(best)) best = rel;
+    }
+    return best;
+  });
 }
 
 /** Attribute bits at a world pixel position. */
